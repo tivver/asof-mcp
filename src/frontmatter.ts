@@ -102,7 +102,10 @@ export function parseDocument(raw: string): ParsedDocument {
 }
 
 const UNSAFE_PLAIN = /^[\s\-?:,[\]{}#&*!|>'"%@`]/;
-const NEEDS_QUOTING = /:\s|\s#|[\n\r\t]|\s$/;
+// A colon immediately followed by whitespace or end-of-line is a YAML mapping
+// indicator; a value ending in ":" must be quoted even though our own parser
+// would read it back unchanged.
+const NEEDS_QUOTING = /:(?:\s|$)|\s#|[\n\r\t]|\s$/;
 
 function serializeScalar(value: FieldValue): string {
   if (value === null) return 'null';

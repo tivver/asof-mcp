@@ -32,7 +32,7 @@ test('handles BOM, CRLF, quoted scalars and escapes', () => {
 });
 
 test('serializes ambiguous strings safely and parses them back', () => {
-  const tricky = ['true', 'false', 'null', '123', '-3.5', '#not-a-comment', 'a: b', 'trailing ', ' leading', 'x # y', ''];
+  const tricky = ['true', 'false', 'null', '123', '-3.5', '#not-a-comment', 'a: b', 'Fix bug:', 'trailing ', ' leading', 'x # y', ''];
   for (const value of tricky) {
     const text = serializeDocument({ title: value }, 'body');
     assert.equal(parseDocument(text).data.title, value, `value ${JSON.stringify(value)}`);

@@ -65,6 +65,10 @@ test('invalid files are skipped with warnings while valid neighbours stay indexe
     await fs.writeFile(path.join(root, 'notes', '20261201-000002-nofm.md'), 'plain markdown without frontmatter');
     await fs.writeFile(path.join(root, 'notes', 'wrong-stem.md'), goodNote.replace('id: 20261201-000000-good', 'id: something-else'));
     await fs.writeFile(path.join(root, 'notes', '20261201-000003-badtime.md'), '---\nid: 20261201-000003-badtime\ntitle: Bad time\ncreated: not-a-date\n---\nbody');
+    await fs.writeFile(
+      path.join(root, 'notes', 'state-shadow.md'),
+      serializeDocument({ id: 'state-shadow', title: 'Reserved prefix', tags: '', created: '2026-12-01T00:00:00.000Z', deleted: false }, 'A note may not claim the state- namespace.'),
+    );
     await fs.writeFile(path.join(root, 'notes', 'ignored.txt'), 'not markdown');
     await fs.mkdir(path.join(root, 'notes', 'subdir.md'));
 
@@ -80,10 +84,11 @@ test('invalid files are skipped with warnings while valid neighbours stay indexe
     const listed = await store.memoryList({ layer: 'all', limit: 50 });
     assert.equal(listed.count, 2);
     assert.deepEqual(listed.items.map((i) => i.id), ['state-storage', '20261201-000000-good']);
-    assert.equal(listed.warnings.length, 7, JSON.stringify(listed.warnings, null, 2));
+    assert.equal(listed.warnings.length, 8, JSON.stringify(listed.warnings, null, 2));
     assert.ok(listed.warnings.some((w) => w.file === 'notes/wrong-stem.md' && w.message.includes('does not match filename')));
+    assert.ok(listed.warnings.some((w) => w.file === 'notes/state-shadow.md' && w.message.includes('reserved "state-" prefix')));
     assert.ok(listed.warnings.some((w) => w.file === 'state/mismatch.md' && w.message.includes('does not match filename')));
-    assert.equal(warnings.length, 7, 'warning sink receives parse problems once per list call');
+    assert.equal(warnings.length, 8, 'warning sink receives parse problems once per list call');
 
     const search = await store.memorySearch({ query: 'quorum' });
     assert.deepEqual(search.results.map((r) => r.id).sort(), ['20261201-000000-good', 'state-storage']);
@@ -474,5 +479,49 @@ test('memory_list defaults to the state index, newest verification first, and li
     assert.equal(all.layer, 'all');
     assert.equal(all.count, 4);
     assert.deepEqual(all.items.map((i) => i.layer), ['state', 'state', 'state', 'notes']);
+  });
+});
+
+test('memory_delete on a missing root reports NOT_FOUND and does not create the root', async () => {
+  const parent = await makeTempRoot('asof-missing-root');
+  const root = path.join(parent, 'does-not-exist');
+  try {
+    const store = new MemoryStore({ root });
+    await assert.rejects(() => store.memoryDelete({ id: '20261201-000000-ghost', reason: 'cleanup' }), hasCode('NOT_FOUND'));
+    await assert.rejects(() => fs.access(root), hasCode('ENOENT'), 'no empty memory root was created just to fail a delete');
+    await assert.rejects(() => fs.access(path.join(root, '.asof.lock')), hasCode('ENOENT'));
+  } finally {
+    await removeTempRoot(parent);
+  }
+});
+
+test('a filesystem error while acquiring the write lock surfaces as IO_ERROR, not INTERNAL_ERROR', async () => {
+  await withStore(async ({ store, root, clock }) => {
+    // A directory squatting on the lock path makes opening/reading the lock fail
+    // with a native errno that is neither EEXIST-retryable nor a MemoryError.
+    await fs.mkdir(path.join(root, '.asof.lock'));
+    await assert.rejects(
+      () => store.memoryAppend({ title: 'Blocked by bad lock path', content: 'must not land' }),
+      hasCode('IO_ERROR'),
+    );
+    await assert.rejects(() => fs.access(path.join(root, 'notes')), hasCode('ENOENT'), 'nothing was written');
+    clock.advance(1);
+  });
+});
+
+test('snapshot sources use exact, case-sensitive, hash-preserving semantics on read and write', async () => {
+  await withStore(async ({ store, root }) => {
+    const written = await store.stateWrite({
+      domain: 'references',
+      content: 'Snapshot whose sources exercise exact list semantics.',
+      sources: ['Note-A', 'note-a', '#special', 'Note-A', 'note-a'],
+    });
+    assert.deepEqual(written.sources, ['Note-A', 'note-a', '#special']);
+    const raw = await fs.readFile(path.join(root, 'state', 'references.md'), 'utf8');
+    assert.ok(raw.includes('sources: "Note-A, note-a, #special"'), raw);
+    const read = await store.memoryRead({ id: 'state-references' });
+    assert.deepEqual(read.sources, ['Note-A', 'note-a', '#special']);
+    const listed = await store.memoryList({ layer: 'state' });
+    assert.deepEqual(listed.items.find((item) => item.id === 'state-references').sources, ['Note-A', 'note-a', '#special']);
   });
 });

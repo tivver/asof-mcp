@@ -94,8 +94,11 @@ function prepare(doc: SearchDocument): PreparedDoc {
   const tf = new Map<string, number>();
   let length = 0;
   length += addTokens(tf, tokenize(doc.title, { includeHanUnigrams: true }), TITLE_WEIGHT);
-  const metaText = [...doc.tags, doc.domain ?? ''].join(' ');
-  length += addTokens(tf, tokenize(metaText, { includeHanUnigrams: true }), TAG_WEIGHT);
+  // A snapshot's domain is already its title and was counted at TITLE_WEIGHT.
+  // Do not feed it into the tag field a second time: that silently made a
+  // snapshot's domain worth title(3) + domain(2) = 5x while notes' titles
+  // stayed at 3x.
+  length += addTokens(tf, tokenize(doc.tags.join(' '), { includeHanUnigrams: true }), TAG_WEIGHT);
   length += addTokens(tf, tokenize(doc.body, { includeHanUnigrams: true }), BODY_WEIGHT);
   return { doc, tf, length };
 }

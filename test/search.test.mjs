@@ -45,6 +45,19 @@ test('ranks by BM25 and applies the snapshot weight', () => {
   assert.equal(ranked[0].doc.id, 'state-storage');
 });
 
+test("a snapshot's domain is counted once as its title, not again as a tag", () => {
+  const body = 'The session store uses WAL mode for concurrent writers.';
+  const docs = [
+    doc({ id: 'note-storage', layer: 'notes', title: 'storage', tags: [], body, dateMs: NOW }),
+    doc({ id: 'state-storage', layer: 'state', title: 'storage', domain: 'storage', tags: [], body, dateMs: NOW }),
+  ];
+  const ranked = rankDocuments(docs, 'storage WAL', { stateWeight: 2, notesHalfLifeDays: 90, nowMs: NOW });
+  const state = ranked.find((r) => r.doc.id === 'state-storage');
+  const note = ranked.find((r) => r.doc.id === 'note-storage');
+  assert.ok(state.score > note.score);
+  assert.ok(Math.abs(state.score / note.score - 2) < 1e-9, 'identical text differs only by the layer multiplier; domain is not double-counted');
+});
+
 test('applies exponential note decay from frontmatter time', () => {
   const old = doc({ id: 'note-old', title: 'Deploy checklist', body: 'Rollback cache TTL', dateMs: NOW - 90 * 86400000 });
   const fresh = doc({ id: 'note-fresh', title: 'Deploy checklist', body: 'Rollback cache TTL', dateMs: NOW });

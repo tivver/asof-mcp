@@ -1,4 +1,5 @@
-import { promises as fs } from 'node:fs';
+import { realpath, promises as fs } from 'node:fs';
+import type { Stats } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import type { AsOfConfig, Mode } from './config.js';
@@ -318,6 +319,25 @@ function parseCommaList(value: FieldValue | undefined, field: string): string[] 
   return out;
 }
 
+/**
+ * References (`sources`) are an exact, case-sensitive list. Unlike tags they
+ * do not get `#` stripping or case-insensitive deduplication on write, so the
+ * reader mirrors `normalizeReferences` rather than the tag normalizer.
+ */
+function parseReferences(value: FieldValue | undefined, field: string): string[] {
+  if (value === undefined || value === null || value === '') return [];
+  if (typeof value !== 'string') throw new FrontmatterError(`${field} must be a comma-separated string`);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of value.split(',')) {
+    const item = part.trim();
+    if (item === '' || seen.has(item)) continue;
+    seen.add(item);
+    out.push(item);
+  }
+  return out;
+}
+
 function parseTime(
   value: string | undefined,
   field: string,
@@ -340,6 +360,9 @@ function parseNote(stem: string, raw: string): NoteRecord {
   const id = asString(data.id);
   if (id === undefined || id.trim() === '') throw new FrontmatterError('Missing required field "id"');
   if (id !== stem) throw new FrontmatterError(`Frontmatter id "${id}" does not match filename "${stem}"`);
+  if (id.startsWith('state-')) {
+    throw new FrontmatterError('Note id must not use the reserved "state-" prefix (it would be routed to state/)');
+  }
   const title = asString(data.title)?.trim();
   if (title === undefined || title === '') throw new FrontmatterError('Missing required field "title"');
   const createdRaw = asString(data.created);
@@ -382,7 +405,7 @@ function parseState(stem: string, raw: string): StateRecord {
     status,
     verifiedAt: verified.iso,
     verifiedMs: verified.ms,
-    sources: parseCommaList(data.sources, 'sources'),
+    sources: parseReferences(data.sources, 'sources'),
     body: parsed.body,
     sizeBytes: Buffer.byteLength(raw, 'utf8'),
   };
@@ -448,8 +471,37 @@ export class MemoryStore {
     }
   }
 
-  private withLock<T>(fn: () => Promise<T>): Promise<T> {
-    return withFileLock(this.lockPath, { timeoutMs: this.lockTimeoutMs, staleMs: this.staleLockMs }, fn);
+  private async withLock<T>(fn: () => Promise<T>): Promise<T> {
+    try {
+      return await withFileLock(this.lockPath, { timeoutMs: this.lockTimeoutMs, staleMs: this.staleLockMs }, fn);
+    } catch (error) {
+      if (error instanceof MemoryError) throw error;
+      if (isErrnoException(error)) {
+        throw new MemoryError('IO_ERROR', `Memory write lock failed (${error.code ?? 'unknown'}): ${ioMessage(error)}`);
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Windows antivirus/indexers and concurrent readers can hold a transient
+   * handle on the destination of rename. Retry only the three errors that a
+   * short wait can clear; everything else fails immediately.
+   */
+  private async renameWithRetry(from: string, to: string): Promise<void> {
+    const retryDelaysMs = [10, 20, 30, 40];
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await fs.rename(from, to);
+        return;
+      } catch (error) {
+        const code = isErrnoException(error) ? error.code : undefined;
+        const transient = code === 'EPERM' || code === 'EACCES' || code === 'EBUSY';
+        const delay = retryDelaysMs[attempt];
+        if (!transient || delay === undefined) throw error;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    }
   }
 
   private async atomicWrite(target: string, content: string): Promise<void> {
@@ -461,7 +513,7 @@ export class MemoryStore {
       await handle.sync();
       await handle.close();
       handle = undefined;
-      await fs.rename(tmp, target);
+      await this.renameWithRetry(tmp, target);
     } catch (error) {
       await handle?.close().catch(() => undefined);
       await fs.unlink(tmp).catch(() => undefined);
@@ -490,11 +542,96 @@ export class MemoryStore {
     }
   }
 
+  /** lstat without following a final symlink; only ENOENT maps to "absent". */
+  private async lstatOptional(target: string, label: string): Promise<Stats | undefined> {
+    try {
+      return await fs.lstat(target);
+    } catch (error) {
+      if (isErrnoException(error) && error.code === 'ENOENT') return undefined;
+      throw new MemoryError('IO_ERROR', `Cannot inspect ${label}: ${ioMessage(error)}`);
+    }
+  }
+
+  /**
+   * Confirm a layer directory really lives at <real-root>/<label>.
+   *
+   * lstat alone is not portable here: Node 20 on Windows reports a directory
+   * junction as an ordinary directory. The native realpath implementation
+   * resolves junctions correctly on Node 20 and newer, so containment of the
+   * resolved layer directory inside the resolved root is the authoritative
+   * check. (The root itself is operator-chosen and may be a symlink.)
+   */
+  private async assertLayerDirectoryContained(dir: string, label: string): Promise<void> {
+    const resolveNative = (target: string): Promise<string> =>
+      new Promise((resolve, reject) => {
+        realpath.native(target, (error, resolved) => (error ? reject(error) : resolve(resolved)));
+      });
+    try {
+      const [realRoot, realDir] = await Promise.all([resolveNative(this.config.root), resolveNative(dir)]);
+      const expected = path.join(realRoot, label);
+      const normalize = (value: string): string => (process.platform === 'win32' ? value.toLowerCase() : value);
+      if (normalize(realDir) !== normalize(expected)) {
+        throw new MemoryError('IO_ERROR', `${label} resolves outside the memory root (${label} must be a real directory, not a symlink or junction)`);
+      }
+    } catch (error) {
+      if (error instanceof MemoryError) throw error;
+      throw new MemoryError('IO_ERROR', `Cannot resolve ${label} directory: ${ioMessage(error)}`);
+    }
+  }
+
+  /** Create a layer directory if needed and refuse to use a symlink in its place. */
+  private async ensureLayerDirectory(dir: string, label: string): Promise<void> {
+    try {
+      await fs.mkdir(dir, { recursive: true });
+    } catch (error) {
+      throw new MemoryError('IO_ERROR', `Cannot create ${label} directory: ${ioMessage(error)}`);
+    }
+    const stat = await this.lstatOptional(dir, label);
+    if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new MemoryError('IO_ERROR', `${label} must be a regular directory; symbolic links are not followed`);
+    }
+    await this.assertLayerDirectoryContained(dir, label);
+  }
+
+  /**
+   * Guard a direct read or delete of notes/<id>.md or state/<domain>.md.
+   * Scans skip symlinks via Dirent; this is the matching check for operations
+   * that address one file by id, so a link placed in a layer cannot redirect
+   * a read outside the memory root. Non-regular entries look absent.
+   */
+  private async assertRegularLayerFile(layerDir: string, target: string, rel: string, notFoundMessage: string): Promise<void> {
+    const label = rel.startsWith('notes/') ? 'notes' : 'state';
+    const dirStat = await this.lstatOptional(layerDir, label);
+    if (!dirStat) throw new MemoryError('NOT_FOUND', notFoundMessage);
+    if (dirStat.isSymbolicLink()) throw new MemoryError('NOT_FOUND', notFoundMessage);
+    if (!dirStat.isDirectory()) throw new MemoryError('IO_ERROR', `Cannot read ${rel}: ${label} is not a directory`);
+    try {
+      await this.assertLayerDirectoryContained(layerDir, label);
+    } catch (error) {
+      // A linked layer is not a valid store; direct reads treat it as absent.
+      throw new MemoryError('NOT_FOUND', notFoundMessage);
+    }
+    const stat = await this.lstatOptional(target, rel);
+    if (!stat) throw new MemoryError('NOT_FOUND', notFoundMessage);
+    if (stat.isSymbolicLink() || !stat.isFile()) throw new MemoryError('NOT_FOUND', notFoundMessage);
+  }
+
   private async listDirectory(dir: string, label: string): Promise<import('node:fs').Dirent[]> {
+    let stat: Stats;
+    try {
+      stat = await fs.lstat(dir);
+    } catch (error) {
+      // Only a missing directory means "empty". Anything else is surfaced.
+      if (isErrnoException(error) && error.code === 'ENOENT') return [];
+      throw new MemoryError('IO_ERROR', `Cannot read ${label} directory: ${ioMessage(error)}`);
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new MemoryError('IO_ERROR', `${label} must be a regular directory; symbolic links and other non-directories are not followed`);
+    }
+    await this.assertLayerDirectoryContained(dir, label);
     try {
       return await fs.readdir(dir, { withFileTypes: true });
     } catch (error) {
-      // Only a missing directory means "empty". Anything else is surfaced.
       if (isErrnoException(error) && error.code === 'ENOENT') return [];
       throw new MemoryError('IO_ERROR', `Cannot read ${label} directory: ${ioMessage(error)}`);
     }
@@ -630,11 +767,14 @@ export class MemoryStore {
       const domain = id.slice('state-'.length);
       if (!DOMAIN_PATTERN.test(domain)) throw new MemoryError('NOT_FOUND', `No snapshot with id "${id}"`);
       const rel = `state/${domain}.md`;
+      const target = path.join(this.stateDir, `${domain}.md`);
+      const missing = `No snapshot with id "${id}"`;
+      await this.assertRegularLayerFile(this.stateDir, target, rel, missing);
       let raw: string;
       try {
-        raw = await fs.readFile(path.join(this.stateDir, `${domain}.md`), 'utf8');
+        raw = await fs.readFile(target, 'utf8');
       } catch (error) {
-        if (isErrnoException(error) && error.code === 'ENOENT') throw new MemoryError('NOT_FOUND', `No snapshot with id "${id}"`);
+        if (isErrnoException(error) && error.code === 'ENOENT') throw new MemoryError('NOT_FOUND', missing);
         throw new MemoryError('IO_ERROR', `Cannot read ${rel}: ${ioMessage(error)}`);
       }
       let record: StateRecord;
@@ -656,11 +796,14 @@ export class MemoryStore {
       body = record.body;
     } else {
       const rel = `notes/${id}.md`;
+      const target = path.join(this.notesDir, `${id}.md`);
+      const missing = `No note with id "${id}"`;
+      await this.assertRegularLayerFile(this.notesDir, target, rel, missing);
       let raw: string;
       try {
-        raw = await fs.readFile(path.join(this.notesDir, `${id}.md`), 'utf8');
+        raw = await fs.readFile(target, 'utf8');
       } catch (error) {
-        if (isErrnoException(error) && error.code === 'ENOENT') throw new MemoryError('NOT_FOUND', `No note with id "${id}"`);
+        if (isErrnoException(error) && error.code === 'ENOENT') throw new MemoryError('NOT_FOUND', missing);
         throw new MemoryError('IO_ERROR', `Cannot read ${rel}: ${ioMessage(error)}`);
       }
       let record: NoteRecord;
@@ -792,7 +935,7 @@ export class MemoryStore {
 
     await this.ensureRoot();
     return this.withLock(async () => {
-      await fs.mkdir(this.notesDir, { recursive: true });
+      await this.ensureLayerDirectory(this.notesDir, 'notes');
       const now = this.now();
       const stamp = formatLocalStamp(now);
       let id = `${stamp}-${slug}`;
@@ -824,13 +967,9 @@ export class MemoryStore {
   }
 
   private async exists(target: string): Promise<boolean> {
-    try {
-      await fs.access(target);
-      return true;
-    } catch (error) {
-      if (isErrnoException(error) && error.code === 'ENOENT') return false;
-      throw new MemoryError('IO_ERROR', `Cannot check ${path.basename(target)}: ${ioMessage(error)}`);
-    }
+    // lstat, not access: a dangling symlink still occupies the id and must not
+    // be silently replaced by a newly generated note.
+    return (await this.lstatOptional(target, path.basename(target))) !== undefined;
   }
 
   async stateWrite(input: StateWriteInput): Promise<StateWriteResult> {
@@ -861,7 +1000,7 @@ export class MemoryStore {
 
     await this.ensureRoot();
     return this.withLock(async () => {
-      await fs.mkdir(this.stateDir, { recursive: true });
+      await this.ensureLayerDirectory(this.stateDir, 'state');
       const target = path.join(this.stateDir, `${domain}.md`);
       await this.atomicWrite(target, fileContent);
       await this.appendAudit({
@@ -899,13 +1038,19 @@ export class MemoryStore {
       throw new MemoryError('INVALID_ARGUMENT', 'reason must be a non-empty string');
     }
     const reason = singleLine(input.reason).slice(0, 500);
+    const target = path.join(this.notesDir, `${id}.md`);
+    const missing = `No note with id "${id}"`;
+    // Probe before taking the lock: deleting a missing note from a missing
+    // root must report NOT_FOUND, and must not create an empty memory root.
+    // The check is repeated inside the lock before the actual read/write.
+    await this.assertRegularLayerFile(this.notesDir, target, `notes/${id}.md`, missing);
     return this.withLock(async () => {
-      const target = path.join(this.notesDir, `${id}.md`);
+      await this.assertRegularLayerFile(this.notesDir, target, `notes/${id}.md`, missing);
       let raw: string;
       try {
         raw = await fs.readFile(target, 'utf8');
       } catch (error) {
-        if (isErrnoException(error) && error.code === 'ENOENT') throw new MemoryError('NOT_FOUND', `No note with id "${id}"`);
+        if (isErrnoException(error) && error.code === 'ENOENT') throw new MemoryError('NOT_FOUND', missing);
         throw new MemoryError('IO_ERROR', `Cannot read notes/${id}.md: ${ioMessage(error)}`);
       }
       let parsed: ReturnType<typeof parseDocument>;
@@ -946,6 +1091,13 @@ export class MemoryStore {
 
   async coreRead(): Promise<CoreReadResult> {
     const limit = this.config.coreLimit;
+    const stat = await this.lstatOptional(this.corePath, 'core.md');
+    if (!stat) {
+      return { exists: false, content: '', chars: 0, limit, within_limit: true };
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw new MemoryError('FORBIDDEN', 'core.md must be a regular file; symbolic links and directories are not read');
+    }
     let raw: string;
     try {
       raw = await fs.readFile(this.corePath, 'utf8');
@@ -972,6 +1124,10 @@ export class MemoryStore {
     }
     await this.ensureRoot();
     return this.withLock(async () => {
+      const existing = await this.lstatOptional(this.corePath, 'core.md');
+      if (existing && (existing.isSymbolicLink() || !existing.isFile())) {
+        throw new MemoryError('FORBIDDEN', 'Refusing to replace core.md because it is not a regular file');
+      }
       await this.atomicWrite(this.corePath, input.content);
       const bytes = Buffer.byteLength(input.content, 'utf8');
       await this.appendAudit({ action: 'core_write', mode: this.mode, chars, bytes });

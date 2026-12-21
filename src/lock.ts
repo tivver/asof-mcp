@@ -12,6 +12,11 @@ export interface LockOptions {
   staleMs?: number;
   retryMinMs?: number;
   retryMaxMs?: number;
+  /**
+   * Test seam, called after a lock has been judged stale and before any
+   * reclamation step touches the filesystem. Production callers never set it.
+   */
+  onStaleObserved?: (lockPath: string, staleRaw: string) => void | Promise<void>;
 }
 
 interface LockPayload {
@@ -79,6 +84,18 @@ async function tryCreate(lockPath: string, payload: LockPayload): Promise<boolea
     return true;
   } catch (error) {
     if (isErrnoException(error) && error.code === 'EEXIST') return false;
+    if (!created && isErrnoException(error) && (error.code === 'EPERM' || error.code === 'EACCES' || error.code === 'EBUSY')) {
+      // Windows may report a lock file that another process has open as
+      // EPERM/EACCES/EBUSY instead of EEXIST. If the path really exists this
+      // is contention; if it does not, the original error is a genuine I/O
+      // failure (for example the directory denies creation).
+      try {
+        await fs.lstat(lockPath);
+        return false;
+      } catch {
+        throw error;
+      }
+    }
     if (created) {
       // We own the new lock file but failed to populate it (for example the
       // disk filled up). Do not leave an empty lock behind to block others.
@@ -92,12 +109,18 @@ async function tryCreate(lockPath: string, payload: LockPayload): Promise<boolea
   }
 }
 
+type LockObservation = { stale: true; raw: string } | { stale: false };
+
 /**
  * Inspect an existing lock and decide whether its holder is gone.
  * Age covers crashes, cross-host mounts and half-written lock files; PID
  * liveness is only trusted for locks written on this host.
+ *
+ * When the answer is "stale", the exact bytes that were judged are returned
+ * with it. Reclamation must compare against those bytes, never re-read the
+ * path and treat whatever is there now as the stale lock.
  */
-async function lockIsStale(lockPath: string, staleMs: number, nowMs: number): Promise<boolean> {
+async function inspectLock(lockPath: string, staleMs: number, nowMs: number): Promise<LockObservation> {
   let raw: string;
   let mtimeMs: number;
   try {
@@ -106,35 +129,47 @@ async function lockIsStale(lockPath: string, staleMs: number, nowMs: number): Pr
     mtimeMs = stat.mtimeMs;
   } catch (error) {
     // The holder released it between our open() and this inspection.
-    if (isErrnoException(error) && error.code === 'ENOENT') return false;
+    if (isErrnoException(error) && error.code === 'ENOENT') return { stale: false };
     throw error;
   }
   const payload = parsePayload(raw);
   if (payload) {
     // Same host: PID liveness is authoritative, so a slow-but-alive local
     // writer is never evicted for age alone.
-    if (payload.hostname === os.hostname()) return !pidAlive(payload.pid);
+    if (payload.hostname === os.hostname()) return pidAlive(payload.pid) ? { stale: false } : { stale: true, raw };
     // Another host: we cannot probe its PIDs, so only age can expire it.
     const age = nowMs - Date.parse(payload.created_at);
-    return Number.isFinite(age) && age > staleMs;
+    return Number.isFinite(age) && age > staleMs ? { stale: true, raw } : { stale: false };
   }
   // Unparseable lock file: only age can condemn it.
-  return nowMs - mtimeMs > staleMs;
+  return nowMs - mtimeMs > staleMs ? { stale: true, raw } : { stale: false };
 }
 
 /**
  * Remove a stale lock without ever deleting a lock that someone else just
- * acquired. The lock file is renamed (atomic) to a unique name first, then the
- * moved copy is checked against what we observed before unlinking it.
+ * acquired.
+ *
+ * `staleRaw` is the exact content that was judged stale, captured at decision
+ * time. If the path no longer holds those bytes, a new holder is already there
+ * and nothing is moved. Otherwise the path is renamed (atomic) to a unique
+ * grave and only moved bytes still equal to `staleRaw` are unlinked. If the
+ * lock was replaced in the instruction-scale gap between the re-check and the
+ * rename, the moved bytes differ and the fresh lock is restored instead of
+ * deleted. Re-reading the path as a new "observed" value would be a TOCTOU
+ * bug: it could bless a brand-new lock as stale.
  */
-async function reclaimStaleLock(lockPath: string, token: string): Promise<void> {
-  let observedRaw: string;
+export async function reclaimStaleLock(lockPath: string, token: string, staleRaw: string): Promise<void> {
+  // Optimistic re-check: if the path no longer holds the bytes we judged
+  // stale, a new holder is already there. Do not move anything at all.
+  let currentRaw: string;
   try {
-    observedRaw = await fs.readFile(lockPath, 'utf8');
+    currentRaw = await fs.readFile(lockPath, 'utf8');
   } catch (error) {
     if (isErrnoException(error) && error.code === 'ENOENT') return;
     throw error;
   }
+  if (currentRaw !== staleRaw) return;
+
   const grave = `${lockPath}.reclaim-${token}`;
   try {
     await fs.rename(lockPath, grave);
@@ -150,7 +185,7 @@ async function reclaimStaleLock(lockPath: string, token: string): Promise<void> 
   } catch {
     return;
   }
-  if (movedRaw !== observedRaw) {
+  if (movedRaw !== staleRaw) {
     // We raced with a live acquisition. Put its lock back only if the path is
     // still free: link()/copyFile(EXCL) refuse to overwrite an existing lock.
     try {
@@ -168,10 +203,27 @@ async function releaseLock(lockPath: string, token: string): Promise<void> {
   try {
     const raw = await fs.readFile(lockPath, 'utf8');
     if (parsePayload(raw)?.token === token) {
-      await fs.unlink(lockPath);
+      await unlinkWithRetry(lockPath);
     }
   } catch (error) {
     if (!(isErrnoException(error) && error.code === 'ENOENT')) throw error;
+  }
+}
+
+/** Unlink with a short retry for transient Windows sharing errors. */
+async function unlinkWithRetry(target: string): Promise<void> {
+  const delaysMs = [5, 10, 20, 40, 80];
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await fs.unlink(target);
+      return;
+    } catch (error) {
+      if (isErrnoException(error) && error.code === 'ENOENT') return;
+      const transient = isErrnoException(error) && (error.code === 'EPERM' || error.code === 'EACCES' || error.code === 'EBUSY');
+      const delay = delaysMs[attempt];
+      if (!transient || delay === undefined) throw error;
+      await sleep(delay);
+    }
   }
 }
 
@@ -205,8 +257,10 @@ export async function withFileLock<T>(
 
   for (;;) {
     if (await tryCreate(lockPath, payload)) break;
-    if (await lockIsStale(lockPath, staleMs, Date.now())) {
-      await reclaimStaleLock(lockPath, token);
+    const observation = await inspectLock(lockPath, staleMs, Date.now());
+    if (observation.stale) {
+      await options.onStaleObserved?.(lockPath, observation.raw);
+      await reclaimStaleLock(lockPath, token, observation.raw);
       continue;
     }
     if (Date.now() >= deadline) {

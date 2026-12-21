@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { MemoryStore } from '../dist/index.js';
-import { withFileLock } from '../dist/lock.js';
+import { reclaimStaleLock, withFileLock } from '../dist/lock.js';
 import { listTmpLeftovers, makeClock, makeTempRoot, readAudit, removeTempRoot } from '../testkit/helpers.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -106,6 +106,69 @@ test('a lock left by a dead local process is reclaimed immediately', async () =>
     assert.equal(ran, true);
     await assert.rejects(() => fs.access(lockPath), { code: 'ENOENT' });
     assert.deepEqual(await listTmpLeftovers(root), []);
+  } finally {
+    await removeTempRoot(root);
+  }
+});
+
+test('P0 regression: a fresh lock that replaced the judged-stale lock is never deleted', async () => {
+  const root = await makeTempRoot('asof-lock');
+  const lockPath = path.join(root, '.asof.lock');
+  try {
+    // The lock judged stale was left by a dead process.
+    const deadRaw = lockPayload({ token: 'dead-holder', pid: 999_999, hostname: os.hostname(), created_at: new Date().toISOString() });
+    await fs.writeFile(lockPath, deadRaw);
+
+    // Between "this stale lock is observed" and reclamation, a live process
+    // replaces it with its own fresh lock. This is the TOCTOU window.
+    const freshRaw = lockPayload({ token: 'successor-live', pid: process.pid, hostname: os.hostname(), created_at: new Date().toISOString() });
+    let replaced = false;
+    let ran = false;
+    await assert.rejects(
+      withFileLock(
+        lockPath,
+        {
+          timeoutMs: 200,
+          staleMs: 60_000,
+          retryMinMs: 5,
+          retryMaxMs: 10,
+          onStaleObserved: async () => {
+            if (replaced) return;
+            replaced = true;
+            await fs.writeFile(lockPath, freshRaw);
+          },
+        },
+        async () => {
+          ran = true;
+        },
+      ),
+      (error) => error.code === 'LOCK_TIMEOUT',
+    );
+    assert.equal(replaced, true, 'the simulated replacement happened after staleness was observed');
+    assert.equal(ran, false, 'a contender must never enter the critical section while the fresh holder owns the lock');
+    assert.equal(await fs.readFile(lockPath, 'utf8'), freshRaw, 'the fresh holder lock is intact');
+    const leftovers = (await fs.readdir(root)).filter((name) => name.includes('.reclaim-'));
+    assert.deepEqual(leftovers, [], 'no grave files remain');
+  } finally {
+    await removeTempRoot(root);
+  }
+});
+
+test('reclaimStaleLock only unlinks bytes that match the stale observation', async () => {
+  const root = await makeTempRoot('asof-lock');
+  const lockPath = path.join(root, '.asof.lock');
+  try {
+    const staleRaw = lockPayload({ token: 'old-generation', pid: 999_999, hostname: os.hostname() });
+    const freshRaw = lockPayload({ token: 'new-generation', pid: process.pid, hostname: os.hostname() });
+    await fs.writeFile(lockPath, freshRaw);
+    await reclaimStaleLock(lockPath, 'reclaimer-1', staleRaw);
+    assert.equal(await fs.readFile(lockPath, 'utf8'), freshRaw);
+
+    // With matching bytes the stale generation is removed as intended.
+    await fs.writeFile(lockPath, staleRaw);
+    await reclaimStaleLock(lockPath, 'reclaimer-2', staleRaw);
+    await assert.rejects(() => fs.access(lockPath), { code: 'ENOENT' });
+    assert.deepEqual((await fs.readdir(root)).filter((name) => name.includes('.reclaim-')), []);
   } finally {
     await removeTempRoot(root);
   }
