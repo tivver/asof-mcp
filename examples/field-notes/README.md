@@ -1,5 +1,7 @@
 # field-notes — a sanitized real-world memory
 
+**English** | [简体中文](README.zh-CN.md)
+
 This directory is a ready-to-run asof-mcp memory root. It is **not** a fictional toy dataset and it is **not** the author's live memory either: it is a small slice of a real, long-running assistant memory that was exported into the asof format and then redacted.
 
 ## What was here before
@@ -13,11 +15,27 @@ The source system was a personal assistant that had kept several hundred Markdow
 
 `state/memory-system.md` and `state/script-encoding.md` are concise snapshots of what those months of incidents settled on. Twelve notes under `notes/` preserve the incidents themselves, written when they happened. Most were translated to English; the newest one is kept in Chinese so the example also exercises Han bigram search. Titles, wording and structure were rewritten during redaction; the technical findings and where possible the measurements were kept.
 
-## How it was sanitized
+## Redaction scope and residual risk
 
-Removed or generalized on purpose: personal names and persona details, machine names, user and project directories, session ids, file-system paths, service endpoints, credentials, third-party account names, private project topics, health and schedule information, and internal tool names that only make sense inside the original setup.
+This is a redacted, rewritten export — **not an anonymity guarantee**.
 
-Kept because they are the point: the engineering lessons, the measured ratios and thresholds, the failure symptoms, and the fix patterns. Generic example paths such as `C:\scripts\scheduled-job.ps1` were invented for this export.
+**Removed or rewritten**
+
+- Personal names, handles and persona details; machine names, user names and account names; hostnames, absolute directories and file-system paths; session ids; service endpoints and credentials.
+- Third-party account names, private project names and topics, health and schedule information, and internal tool or plugin names that only make sense inside the original setup.
+- Private domain labels were replaced with neutral technical domains (`memory-system`, `script-encoding`); the experiment's named query topics were reduced to generic status/fact categories. Most text was translated into English and all of it was edited for public reading; the newest note stays in Chinese.
+
+**Deliberately retained**
+
+- **Event dates and times.** The timestamps in ids, `created` and `verified_at` are the original wall-clock dates (to the second where the source had them). They are kept because ordering, recency decay and the "newer note supersedes older one" lesson depend on real chronology. They are not invented or shifted.
+- **Concrete engineering numbers.** Sizes, ratios, counts and thresholds (for example the 10 KB vs 60 KB observation, note counts, snapshot counts and limit values) are kept close to the source because they are the evidence. A few units and wording were normalized for readability.
+- **Failure symptoms and fix patterns**, with names and locations of the private systems stripped out.
+
+Generic example paths such as `C:\scripts\scheduled-job.ps1` are invented. The demo is frozen at its v0.1.0 content; later edits to this README do not rewrite the notes or snapshots.
+
+**Combination risk**
+
+No direct identifier remains, but removal is not the same as mathematical anonymization. A distinctive *combination* of dates, measurements, incident sequence and technical setup could still be recognized by someone already familiar with the source system, even when every individual field looks harmless. Treat this as a sanitized real-world case study, not as k-anonymous data. When exporting your own memory, review tuples of fields rather than one field at a time, and consider coarsening timestamps or numeric values — or replacing incidents with synthetic equivalents — wherever the exact value is not needed for the lesson.
 
 If you fork asof-mcp for your own memory, do not copy the numbers as configuration. Copy the habit: verify against your own library and write down the date you verified it.
 

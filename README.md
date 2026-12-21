@@ -1,5 +1,7 @@
 # asof-mcp
 
+**English** | [简体中文](README.zh-CN.md)
+
 **As-of-now state snapshots over an append-only Markdown log.**
 
 `asof-mcp` is a local, zero-database [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) memory server for AI agents. It keeps **what happened** (`notes/`, an append-only log) apart from **what is true as of now** (`state/`, one concise snapshot per domain), in plain Markdown files you can read, edit and version with Git.
@@ -9,6 +11,8 @@
 ## Quick start — about a minute
 
 You need **Node.js 20+** and **Git**. The first `npx` run fetches this repository and builds it (network needed, may take a little while); later runs use the cache. Nothing runs in the background.
+
+> **Supply-chain note.** The `npx github:` form downloads code from GitHub and runs its dependency installation and build scripts (`prepare` → `tsc`) on your machine, then launches a local MCP server with your user privileges that reads and writes files under the `--root` you pass. Only run a repository revision you trust; pin a commit or tag if you want repeatable code. asof-mcp does not sandbox that process; the server itself makes no network requests at run time.
 
 ### 1. Create a memory root
 
@@ -262,8 +266,8 @@ Both `--flag value` and `--flag=value` are accepted. Invalid configuration exits
 ## Example: worker → curator handoff
 
 1. A worker session encounters a lock-contention problem and calls `memory_append` with a self-contained note. It does not touch snapshots.
-2. Later, a curator session (separate process, `--mode curator`) reads the new notes since each domain's `verified_at`, reads the existing snapshot, reconciles conflicts, removes process narrative, and calls `state_write` for the affected domain with `sources` pointing at the notes that support it.
-3. The next worker session reads `asof://state-index` or calls `memory_list`, reads `state-storage`, and continues from current truth. The old note with the outdated claim is still in the log with its date; it is simply not what the snapshot asserts as of today.
+2. Later, a curator session (separate process, `--mode curator`) reads the new notes since each domain's `verified_at`, reads the existing snapshot, reconciles conflicts, removes process narrative, and calls `state_write` for the affected domain — here `backend-api` — with `sources` pointing at the notes that support it.
+3. The next worker session reads `asof://state-index` or calls `memory_list`, reads `state-backend-api`, and continues from current truth. The old note with the outdated claim is still in the log with its date; it is simply not what the snapshot asserts as of today.
 
 A complete prompt for the curator session is in [`docs/CURATOR_PROMPT.md`](docs/CURATOR_PROMPT.md).
 
