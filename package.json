@@ -1,0 +1,48 @@
+{
+  "name": "asof-mcp",
+  "version": "0.1.0",
+  "description": "As-of-now state snapshots over an append-only Markdown log — a local, zero-database MCP memory server.",
+  "license": "MIT",
+  "author": "tivver",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tivver/asof-mcp.git"
+  },
+  "homepage": "https://github.com/tivver/asof-mcp#readme",
+  "type": "module",
+  "bin": {
+    "asof-mcp": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "docs",
+    "examples",
+    "LICENSE",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepare": "npm run build",
+    "test": "npm run build && node --test",
+    "test:only": "node --test",
+    "start": "node dist/cli.js"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "memory",
+    "markdown",
+    "agents",
+    "state-snapshots"
+  ],
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.0",
+    "typescript": "^5.9.0"
+  }
+}

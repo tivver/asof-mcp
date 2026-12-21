@@ -1,0 +1,206 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+import { MemoryStore } from '../dist/index.js';
+import { withFileLock } from '../dist/lock.js';
+import { listTmpLeftovers, makeClock, makeTempRoot, readAudit, removeTempRoot } from '../testkit/helpers.mjs';
+
+const execFileAsync = promisify(execFile);
+const STORE_URL = pathToFileURL(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'store.js')).href;
+
+function lockPayload(overrides = {}) {
+  return JSON.stringify({ token: 'foreign-token', pid: process.pid, hostname: os.hostname(), created_at: new Date().toISOString(), ...overrides });
+}
+
+test('withFileLock creates an exclusive lock, runs the callback, and releases it', async () => {
+  const root = await makeTempRoot('asof-lock');
+  const lockPath = path.join(root, '.asof.lock');
+  try {
+    let seen;
+    const value = await withFileLock(lockPath, {}, async () => {
+      seen = JSON.parse(await fs.readFile(lockPath, 'utf8'));
+      return 42;
+    });
+    assert.equal(value, 42);
+    assert.equal(seen.pid, process.pid);
+    assert.equal(seen.hostname, os.hostname());
+    assert.equal(typeof seen.token, 'string');
+    await assert.rejects(() => fs.access(lockPath), { code: 'ENOENT' });
+
+    await assert.rejects(
+      withFileLock(lockPath, { timeoutMs: 200 }, async () => {
+        throw new Error('boom');
+      }),
+      /boom/,
+    );
+    await assert.rejects(() => fs.access(lockPath), { code: 'ENOENT' }, 'lock released when callback throws');
+  } finally {
+    await removeTempRoot(root);
+  }
+});
+
+test('a live holder is respected until timeout, never stolen', async () => {
+  const root = await makeTempRoot('asof-lock');
+  const lockPath = path.join(root, '.asof.lock');
+  try {
+    const original = lockPayload({ pid: process.pid, hostname: os.hostname() });
+    await fs.writeFile(lockPath, original);
+    const started = Date.now();
+    await assert.rejects(
+      withFileLock(lockPath, { timeoutMs: 150, staleMs: 60_000, retryMinMs: 5, retryMaxMs: 15 }, async () => 'never'),
+      (error) => error.code === 'LOCK_TIMEOUT' && /waiting for the memory write lock/.test(error.message),
+    );
+    assert.ok(Date.now() - started >= 120, 'waited for the configured timeout');
+    assert.equal(await fs.readFile(lockPath, 'utf8'), original, 'held lock was not modified or removed');
+  } finally {
+    await removeTempRoot(root);
+  }
+});
+
+test('a slow local holder is never stolen for age alone', async () => {
+  const root = await makeTempRoot('asof-lock');
+  const lockPath = path.join(root, '.asof.lock');
+  try {
+    const slow = lockPayload({ pid: process.pid, hostname: os.hostname(), created_at: new Date(Date.now() - 60_000).toISOString() });
+    await fs.writeFile(lockPath, slow);
+    await assert.rejects(
+      withFileLock(lockPath, { timeoutMs: 100, staleMs: 50, retryMinMs: 5, retryMaxMs: 10 }, async () => 'never'),
+      (error) => error.code === 'LOCK_TIMEOUT',
+    );
+    assert.equal(await fs.readFile(lockPath, 'utf8'), slow);
+  } finally {
+    await removeTempRoot(root);
+  }
+});
+
+test('a fresh lock from another host is also respected', async () => {
+  const root = await makeTempRoot('asof-lock');
+  const lockPath = path.join(root, '.asof.lock');
+  try {
+    await fs.writeFile(lockPath, lockPayload({ hostname: 'some-other-host', pid: 4 }));
+    await assert.rejects(
+      withFileLock(lockPath, { timeoutMs: 100, staleMs: 60_000, retryMinMs: 5, retryMaxMs: 10 }, async () => 'never'),
+      (error) => error.code === 'LOCK_TIMEOUT',
+    );
+  } finally {
+    await removeTempRoot(root);
+  }
+});
+
+test('a lock left by a dead local process is reclaimed immediately', async () => {
+  const root = await makeTempRoot('asof-lock');
+  const lockPath = path.join(root, '.asof.lock');
+  try {
+    await fs.writeFile(lockPath, lockPayload({ pid: 999_999, hostname: os.hostname(), created_at: new Date().toISOString() }));
+    let ran = false;
+    await withFileLock(lockPath, { timeoutMs: 1500, staleMs: 10 * 60_000, retryMinMs: 5, retryMaxMs: 10 }, async () => {
+      ran = true;
+      const ours = JSON.parse(await fs.readFile(lockPath, 'utf8'));
+      assert.equal(ours.pid, process.pid);
+    });
+    assert.equal(ran, true);
+    await assert.rejects(() => fs.access(lockPath), { code: 'ENOENT' });
+    assert.deepEqual(await listTmpLeftovers(root), []);
+  } finally {
+    await removeTempRoot(root);
+  }
+});
+
+test('an expired lock from another host is reclaimed by age', async () => {
+  const root = await makeTempRoot('asof-lock');
+  const lockPath = path.join(root, '.asof.lock');
+  try {
+    await fs.writeFile(lockPath, lockPayload({ hostname: 'gone-host', created_at: new Date(Date.now() - 5000).toISOString() }));
+    let ran = false;
+    await withFileLock(lockPath, { timeoutMs: 1500, staleMs: 1000, retryMinMs: 5, retryMaxMs: 10 }, async () => {
+      ran = true;
+    });
+    assert.equal(ran, true);
+    await assert.rejects(() => fs.access(lockPath), { code: 'ENOENT' });
+  } finally {
+    await removeTempRoot(root);
+  }
+});
+
+test('an unparseable lock is reclaimed only once it is old enough', async () => {
+  const root = await makeTempRoot('asof-lock');
+  const lockPath = path.join(root, '.asof.lock');
+  try {
+    await fs.writeFile(lockPath, 'half-written garbage');
+    await assert.rejects(
+      withFileLock(lockPath, { timeoutMs: 80, staleMs: 1500, retryMinMs: 5, retryMaxMs: 10 }, async () => 'never'),
+      (error) => error.code === 'LOCK_TIMEOUT',
+    );
+    const old = new Date(Date.now() - 5000);
+    await fs.utimes(lockPath, old, old);
+    let ran = false;
+    await withFileLock(lockPath, { timeoutMs: 1000, staleMs: 1500, retryMinMs: 5, retryMaxMs: 10 }, async () => {
+      ran = true;
+    });
+    assert.equal(ran, true);
+  } finally {
+    await removeTempRoot(root);
+  }
+});
+
+test('30 concurrent in-process appends all land with unique ids and complete audit entries', async () => {
+  const root = await makeTempRoot('asof-concurrent');
+  try {
+    const clock = makeClock('2026-12-21T13:30:05.000Z');
+    const store = new MemoryStore({ root, now: clock.now });
+    const results = await Promise.all(
+      Array.from({ length: 30 }, (_, i) => store.memoryAppend({ title: `Concurrent ${i}`, content: `Body of writer ${i}`, slug: 'race' })),
+    );
+    const ids = new Set(results.map((r) => r.id));
+    assert.equal(ids.size, 30);
+    for (const r of results) assert.match(r.id, /^\d{8}-\d{6}-race(-\d+)?$/);
+    const files = (await fs.readdir(path.join(root, 'notes'))).filter((n) => n.endsWith('.md'));
+    assert.equal(files.length, 30);
+    for (const r of results) {
+      const read = await store.memoryRead({ id: r.id });
+      assert.match(read.content, /^Body of writer \d+$/);
+    }
+    const audit = await readAudit(root);
+    assert.equal(audit.length, 30);
+    assert.equal(new Set(audit.map((a) => a.id)).size, 30);
+    await assert.rejects(() => fs.access(path.join(root, '.asof.lock')), { code: 'ENOENT' });
+    assert.deepEqual(await listTmpLeftovers(root), []);
+  } finally {
+    await removeTempRoot(root);
+  }
+});
+
+test('separate OS processes serialize through the same lock file', async () => {
+  const root = await makeTempRoot('asof-multiproc');
+  try {
+    const script = [
+      "const { MemoryStore } = await import(process.env.STORE_URL);",
+      'const store = new MemoryStore({ root: process.env.ROOT });',
+      'const worker = process.env.WORKER;',
+      'for (let i = 0; i < 5; i += 1) {',
+      '  await store.memoryAppend({ title: `Process ${worker} item ${i}`, content: `payload ${worker}-${i}`, slug: `p${worker}-n${i}` });',
+      '}',
+    ].join('\n');
+    const workers = Array.from({ length: 4 }, (_, worker) =>
+      execFileAsync(process.execPath, ['--input-type=module', '-e', script], {
+        env: { ...process.env, ROOT: root, STORE_URL, WORKER: String(worker) },
+      }),
+    );
+    await Promise.all(workers);
+    const store = new MemoryStore({ root });
+    const listed = await store.memoryList({ layer: 'notes', limit: 100 });
+    assert.equal(listed.count, 20);
+    const audit = await readAudit(root);
+    assert.equal(audit.length, 20);
+    assert.equal(new Set(audit.map((a) => a.id)).size, 20);
+    await assert.rejects(() => fs.access(path.join(root, '.asof.lock')), { code: 'ENOENT' });
+    assert.deepEqual(await listTmpLeftovers(root), []);
+  } finally {
+    await removeTempRoot(root);
+  }
+});
