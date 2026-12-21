@@ -22,7 +22,7 @@ async function connect(root, mode, extraArgs = [], env = undefined) {
     env,
     stderr: 'pipe',
   });
-  const client = new Client({ name: 'asof-mcp-test', version: '0.1.0' });
+  const client = new Client({ name: 'asof-mcp-test', version: '0.2.0' });
   await client.connect(transport);
   return { client, transport };
 }
@@ -214,12 +214,13 @@ test('CLI help, version and usage errors have clean exit codes', () => {
   delete env.ASOF_MEMORY_ROOT;
   const help = spawnSync(process.execPath, [CLI, '--help'], { encoding: 'utf8', env });
   assert.equal(help.status, 0);
-  assert.match(help.stdout, /Usage:\s+asof-mcp --root <dir>/);
+  assert.match(help.stdout, /asof-mcp init \[<dir>\]/);
+  assert.match(help.stdout, /asof-mcp --root <dir>/);
   assert.equal(help.stderr, '');
 
   const version = spawnSync(process.execPath, [CLI, '--version'], { encoding: 'utf8', env });
   assert.equal(version.status, 0);
-  assert.equal(version.stdout.trim(), '0.1.0');
+  assert.equal(version.stdout.trim(), '0.2.0');
 
   const missing = spawnSync(process.execPath, [CLI], { encoding: 'utf8', env });
   assert.equal(missing.status, 2);

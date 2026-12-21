@@ -2,68 +2,38 @@
 
 **As-of-now state snapshots over an append-only Markdown log.**
 
-`asof-mcp` is a local, zero-database [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) memory server for AI agents. Instead of throwing everything into a black-box vector store, it separates **what happened** from **what is true as of now** — using plain UTF-8 Markdown files you can read, edit, and version with Git.
+`asof-mcp` is a local, zero-database [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) memory server for AI agents. It keeps **what happened** (`notes/`, an append-only log) apart from **what is true as of now** (`state/`, one concise snapshot per domain), in plain Markdown files you can read, edit and version with Git.
 
-> **Status:** v0.1.0, usable from source. Not published to npm; build it locally and point your MCP client at `dist/cli.js`.
+> **Version 0.2.0.** Source is on GitHub and runs directly through `npx` from this repository. It is **not published to the npm registry** — there is no `npm install asof-mcp` package to maintain; GitHub `main` is the release.
 
-## Why `asof-mcp`?
+## Quick start — about a minute
 
-Most agent memory systems rely on automatic fact extraction and vector RAG. In real long-running work, two failure modes show up quickly:
+You need **Node.js 20+** and **Git**. The first `npx` run fetches this repository and builds it (network needed, may take a little while); later runs use the cache. Nothing runs in the background.
 
-1. **Stale and current facts collide.** An old decision and the newer decision that superseded it get retrieved together, leaving the agent unsure what is true now.
-2. **Self-maintained summaries bloat into work logs.** When the same session doing the engineering is also responsible for updating its own summary, sunk-cost bias kicks in — every debugging detour feels "worth keeping", and a 10 KB state summary balloons into a 60 KB play-by-play transcript.
-
-`asof-mcp` addresses both structurally rather than by asking a model to be disciplined:
-
-- **Two layers, both plain Markdown**
-  - `notes/` — an **append-only event log**. Decisions, incidents, experiments, corrections. Written once; outdated facts are superseded, not erased.
-  - `state/` — one **materialized snapshot per domain**, describing current ground truth *as of* its verification date. The acceptance test is one sentence: a fresh session can continue from the snapshot without reading history.
-- **Role-separated write permissions, enforced by tool handles**
-  - `--mode worker`: daily and engineering sessions can read everything and append notes, but their server does not expose any tool that writes `state/`.
-  - `--mode curator`: a dedicated review/compaction session gets `state_write` and `memory_delete`. It was not involved in the work, so it can cut the process narrative.
-  - `--mode full`: adds `core_write` for the trusted operator of `core.md`.
-- **Prompt-cache friendly**
-  - The snapshot index is exposed as an MCP resource (`asof://state-index`) designed to be read once at session start and frozen in the prompt. Search and list still read live files, so writes are immediately discoverable without mutating the cached prefix.
-- **Boring, resilient storage**
-  - No SQLite, no vector database, no embedding API, no background service. The only runtime dependency is `@modelcontextprotocol/sdk`.
-  - Cross-process lock file, atomic replacement (temp file → `fsync` → `rename`), tombstones instead of physical deletes, frontmatter timestamps instead of filesystem `mtime`, explicit errors instead of silent empty results.
-
-## Quick start (from source)
-
-Requires **Node.js 20 or newer** (test suite passes on Node 20.20.2 and Node 24.21.0 on Windows).
+### 1. Create a memory root
 
 ```bash
-git clone https://github.com/tivver/asof-mcp.git
-cd asof-mcp
-npm install
-npm run build
-npm test
+npx -y github:tivver/asof-mcp init ./my-memory
 ```
 
-Try it against the included example memory:
+`init` creates the directory and fills it with the bundled **field-notes demo**: a starter `core.md`, 2 snapshots and 12 short notes. It prints the absolute path and ready-to-paste client configs.
 
-```bash
-node dist/cli.js --help
-node dist/cli.js --root examples/field-notes --mode worker
-# It speaks MCP over stdio; Ctrl+C to stop when started by hand.
-```
+- Want a blank memory instead? `npx -y github:tivver/asof-mcp init ./my-memory --empty` creates `notes/`, `state/` and a short starter `core.md`, nothing else.
+- `init` refuses a non-empty directory. `--force` lets it add only the starter files that are missing; existing files are never overwritten.
+- The default directory when none is given is `./asof-memory`.
 
-The example under [`examples/field-notes`](examples/field-notes/README.md) is a **redacted, sanitized slice of a real long-running assistant memory**, exported into asof format — not a fictional toy set. It ships two snapshots, twelve notes and a small `core.md`.
+### 2. Connect your MCP client as a worker
 
-## Connect your MCP client
-
-Replace the paths with absolute paths on your machine. `command` may be `node` from your `PATH`, or an absolute path to a Node 20+ executable.
-
-**Daily / coding sessions (`worker`)**
+Use the **absolute path** printed by `init` (JSON needs forward slashes or escaped backslashes on Windows):
 
 ```json
 {
   "mcpServers": {
     "asof": {
-      "command": "node",
+      "command": "npx",
       "args": [
-        "/absolute/path/to/asof-mcp/dist/cli.js",
-        "--root", "/absolute/path/to/memory",
+        "-y", "github:tivver/asof-mcp",
+        "--root", "/absolute/path/to/my-memory",
         "--mode", "worker"
       ]
     }
@@ -71,16 +41,20 @@ Replace the paths with absolute paths on your machine. `command` may be `node` f
 }
 ```
 
-**Dedicated curation / review sessions (`curator`)**
+Restart or reload your MCP client. A worker can search and read both layers, list snapshots and notes, and append new notes. With the demo memory it has 2 snapshots and 12 notes to work with immediately. (`core_read` is available too.)
+
+### 3. Give it a curator — the part that keeps truth current
+
+The worker deliberately **cannot** write snapshots. Notes you append are immediately searchable, but turning them into current truth is a separate job for a different model session:
 
 ```json
 {
   "mcpServers": {
     "asof-curator": {
-      "command": "node",
+      "command": "npx",
       "args": [
-        "/absolute/path/to/asof-mcp/dist/cli.js",
-        "--root", "/absolute/path/to/memory",
+        "-y", "github:tivver/asof-mcp",
+        "--root", "/absolute/path/to/my-memory",
         "--mode", "curator"
       ]
     }
@@ -88,9 +62,64 @@ Replace the paths with absolute paths on your machine. `command` may be `node` f
 }
 ```
 
-Run the curator as a **separate session** with the template in [`docs/CURATOR_PROMPT.md`](docs/CURATOR_PROMPT.md). Do not enable the curator server inside the engineering session.
+Run that config in a **separate session** (not the one doing your work) with the prompt template from [`docs/CURATOR_PROMPT.md`](docs/CURATOR_PROMPT.md). Run it after a batch of notes, at the end of a work session, or on a schedule you choose. It reads recent notes and rewrites the affected snapshots. Nothing calls an LLM automatically: asof-mcp is the storage and permission boundary, your host provides the model.
 
-On Windows, JSON strings need either forward slashes (`"C:/tools/asof-mcp/dist/cli.js"`) or escaped backslashes. The memory root is created on first write; a missing directory is simply an empty memory.
+Want to pin a specific revision? Replace the GitHub spec with `github:tivver/asof-mcp#<commit-or-tag>`.
+
+## What you get
+
+- **Two layers, both plain Markdown**
+  - `notes/` — **append-only event log**. Decisions, incidents, experiments, corrections. Written once; outdated facts are superseded, not erased.
+  - `state/` — one **materialized snapshot per domain**, describing current ground truth *as of* its verification date. Acceptance test: a fresh session can continue from the snapshot without reading history.
+- **Role-separated write permissions, enforced by tool handles**
+  - `--mode worker`: daily and engineering sessions read everything and append notes, but their server exposes no tool that writes `state/`.
+  - `--mode curator`: a dedicated review/compaction session gets `state_write` and `memory_delete`.
+  - `--mode full`: adds `core_write` for the trusted operator of `core.md`.
+- **Prompt-cache friendly**: the snapshot index is an MCP resource (`asof://state-index`) designed to be read once at session start and frozen in the prompt. Search and list still read live files, so writes are immediately discoverable without mutating the cached prefix.
+- **Boring, resilient storage**: no SQLite, no vector database, no embedding API, no daemon. The only runtime dependency is `@modelcontextprotocol/sdk`. Cross-process lock file, atomic replacement (temp file → `fsync` → `rename`), tombstones instead of physical deletes, frontmatter timestamps instead of filesystem `mtime`, explicit errors instead of silent empty results.
+
+## Why this design exists
+
+Two failure modes show up quickly in long-running agent memory:
+
+1. **Stale and current facts collide.** An old decision and the newer one that superseded it get retrieved together, leaving the agent unsure what is true now.
+2. **Self-maintained summaries bloat into work logs.** When the same session doing the engineering also maintains its own summary, sunk-cost bias kicks in — every debugging detour feels "worth keeping", and a 10 KB state summary balloons into a 60 KB play-by-play transcript.
+
+`asof-mcp` addresses both structurally rather than by asking a model to be disciplined: current truth lives in snapshots a dedicated curator rewrites; raw history stays in notes workers append. The bundled example is a redacted slice of a real memory that learned these lessons the hard way.
+
+## The `init` command
+
+```text
+asof-mcp init [<dir>] [--empty] [--force]
+```
+
+| Option | Effect |
+|---|---|
+| `<dir>` | Target memory root. Missing parents are created. Default `./asof-memory`. |
+| *(none)* | Copies the bundled field-notes demo: `core.md`, 2 snapshots under `state/`, 12 notes under `notes/`. No README, code or config is written into your directory. |
+| `--empty` | Creates only `notes/`, `state/` and a short starter `core.md`. No sample notes or snapshots. |
+| `--force` | Allows a non-empty existing directory. Copies or creates only what is missing; an existing `core.md`, note or snapshot is never overwritten. |
+
+`init` refuses a target that is a file, a symlink, or a non-empty directory without `--force`, and refuses `notes`/`state` entries that exist but are not real directories. Demo files are ordinary memory files: keep them as a playground, edit them, or initialize a fresh root for real use.
+
+## Using from source (development)
+
+Building from a clone is only needed if you want to change the code. The `npx github:` route above already builds on install via the package's `prepare` script.
+
+```bash
+git clone https://github.com/tivver/asof-mcp.git
+cd asof-mcp
+npm install
+npm run build
+npm test
+node dist/cli.js --help
+node dist/cli.js init /tmp/try-asof          # or any path; omit --empty for the demo
+node dist/cli.js --root /tmp/try-asof --mode worker
+```
+
+For local development configs, replace `"command": "npx", "args": ["-y", "github:tivver/asof-mcp", ...]` with `"command": "node", "args": ["/absolute/path/to/asof-mcp/dist/cli.js", ...]`.
+
+The bundled [`examples/field-notes`](examples/field-notes/README.md) is a **redacted, sanitized slice of a real long-running assistant memory**, exported into asof format — not a fictional toy set. It ships two snapshots, twelve notes and a small `core.md`; `init` copies exactly those memory files.
 
 ## Memory layout
 
@@ -206,14 +235,15 @@ Error results use MCP `isError: true` with JSON text `{ "error": { "code", "mess
 ## CLI options
 
 ```text
-asof-mcp --root <dir> [options]
+asof-mcp init [<dir>] [--empty] [--force]   Create a ready-to-use memory root
+asof-mcp --root <dir> [options]             Run the MCP server over stdio
 
 --root <dir>                  Memory root (or env ASOF_MEMORY_ROOT; --root wins)
 --mode <worker|curator|full>  Tool surface (default: worker)
 --state-weight <number>       Snapshot score multiplier > 0 (default: 2.0)
 --core-limit <number>         Hard core.md limit in Unicode characters (default: 3000)
 --notes-half-life-days <n>    Note recency half-life; 0 disables decay (default: 90)
--h, --help                    Help (exit 0)
+-h, --help                    Help (exit 0); `asof-mcp init --help` for the initializer
 -V, --version                 Version (exit 0)
 ```
 
@@ -239,23 +269,25 @@ A complete prompt for the curator session is in [`docs/CURATOR_PROMPT.md`](docs/
 
 ## What it deliberately does not do
 
-- No embeddings, vector store, automatic fact extraction or LLM calls. Ranking is lexical and deterministic; curation is a role you run, not magic performed by the server.
+- **No npm registry package.** Distribution is `npx github:tivver/asof-mcp` or a clone; the project is maintained on GitHub without a versioned registry release treadmill.
+- **No built-in LLM or automatic curation.** The server enforces who may write what; your MCP host runs the worker and curator sessions. Without a curator you get an append-only searchable log, not self-updating snapshots.
+- No embeddings, vector store, automatic fact extraction or LLM calls. Ranking is lexical and deterministic.
 - No auth, multi-tenant isolation or network transport. It is a local stdio server over a directory you control.
 - No physical deletion, undo or backups. Tombstones are marks in Markdown; use Git if you want history of snapshot rewrites.
 - No guarantee that a snapshot is correct. It records `verified_at` and `sources` so a careful reader can judge its freshness; only the curator's discipline keeps it true.
 
 ## Documentation and development
 
-- [`docs/SPEC.md`](docs/SPEC.md) — full technical specification, on-disk contracts, scoring formula, concurrency and design rationale.
+- [`docs/SPEC.md`](docs/SPEC.md) — full technical specification, on-disk contracts, scoring formula, concurrency, `init` behavior and design rationale.
 - [`docs/CURATOR_PROMPT.md`](docs/CURATOR_PROMPT.md) — copy-paste prompt template for the dedicated curator session.
-- [`examples/field-notes/README.md`](examples/field-notes/README.md) — provenance and sanitization notes for the example memory.
+- [`examples/field-notes/README.md`](examples/field-notes/README.md) — provenance and sanitization notes for the bundled example memory.
 
 ```bash
 npm run build        # tsc → dist/
 npm test             # builds, then runs unit + integration tests with node --test
 ```
 
-The test suite covers frontmatter round-trips, tokenization and ranking, decay and weighting, pagination, tombstones, hard limits, lock contention (including separate OS processes), and real MCP stdio clients in all three modes.
+The suite covers frontmatter round-trips, tokenization and ranking, decay and weighting, pagination, tombstones, hard limits, lock contention (including separate OS processes), the initializer, and real MCP stdio clients in all three modes. It runs on Node 20.20.2 and Node 24.21.0 on Windows.
 
 ## License
 

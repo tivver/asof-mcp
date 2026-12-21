@@ -1,4 +1,4 @@
-# asof-mcp — technical specification (v0.1.0)
+# asof-mcp — technical specification (v0.2.0)
 
 > Status: implemented and covered by the test suite. This document is the authority on on-disk contracts, MCP behavior, ranking and failure semantics. The README is the shorter operator guide.
 
@@ -17,7 +17,9 @@ Goals:
 4. Fail loudly where silence would corrupt trust: hard limits, unreadable files, lock contention, partial deletes.
 5. Be cheap for a host to inject: a frozen index resource, on-demand full reads, no per-turn server push.
 
-Non-goals in v0.1: semantic/vector retrieval, automatic fact extraction, LLM calls inside the server, scheduling or running the curator, multi-user auth, network transports, encryption, physical deletion, backup/restore, Windows ACL management, distributed consensus on network filesystems.
+Distribution in v0.2: source on GitHub (`tivver/asof-mcp`), runnable through `npx -y github:tivver/asof-mcp`; deliberately not published to the npm registry.
+
+Non-goals in v0.2: semantic/vector retrieval, automatic fact extraction, LLM calls inside the server, scheduling or running the curator, multi-user auth, network transports, encryption, physical deletion, backup/restore, Windows ACL management, distributed consensus on network filesystems.
 
 Runtime: TypeScript compiled to ESM for Node.js >= 20. Only runtime dependency: `@modelcontextprotocol/sdk` (v1.x, currently ^1.32.3). Development dependencies: `typescript`, `@types/node`.
 
@@ -220,7 +222,27 @@ As §2.5. `core_write` result `{chars, limit, bytes}`; audit action `core_write`
 
 ### 3.5 CLI
 
-`--root`/`ASOF_MEMORY_ROOT`, `--mode`, `--state-weight` finite >0 default 2.0, `--core-limit` positive integer default 3000, `--notes-half-life-days` finite >=0 default 90 (0 disables decay), `-h/--help`, `-V/--version`. Both `--flag value` and `--flag=value`. Unknown option/positional/missing value/invalid number → stderr message plus usage, exit code 2. Help/version write stdout, exit 0, and do not require a root. A normal run connects stdio and stays alive until the client closes the pipe. Fatal runtime errors: stderr and exit code 1.
+Server invocation: `--root`/`ASOF_MEMORY_ROOT`, `--mode`, `--state-weight` finite >0 default 2.0, `--core-limit` positive integer default 3000, `--notes-half-life-days` finite >=0 default 90 (0 disables decay), `-h/--help`, `-V/--version`. Both `--flag value` and `--flag=value`. Unknown option/positional/missing value/invalid number → stderr message plus usage, exit code 2. Help/version write stdout, exit 0, and do not require a root. A normal run connects stdio and stays alive until the client closes the pipe. Fatal runtime errors: stderr and exit code 1.
+
+When the first argument is `init`, the initializer subcommand is dispatched instead of starting MCP. Version is reported as `0.2.0`.
+
+### 3.6 `init` subcommand
+
+`asof-mcp init [<dir>] [--empty] [--force]` prepares a memory root for immediate use. `<dir>` resolves against the current working directory and defaults to `./asof-memory`. Options may appear in any order around the single optional positional directory. `-h/--help` prints initializer usage to stdout and exits 0. Unknown options or more than one positional directory are configuration errors: stderr plus usage, exit 2. Filesystem conflicts are reported on stderr and exit 2.
+
+Target rules:
+
+- A missing target is created recursively. An existing target must be a real directory (a file or symlink is `CONFLICT`).
+- If the target exists and contains any entry, `init` refuses with `CONFLICT` unless `--force` is given. Without `--force` nothing is written on refusal.
+- Inside the target, `notes/` and `state/` are created if absent. If either name exists but is a symlink or non-directory, `init` refuses with `CONFLICT` and does not follow it.
+- Existing files are never overwritten, with or without `--force`: creation uses exclusive flags (`wx` for files written from text, `COPYFILE_EXCL` for copied files). With `--force`, missing starter files are added and existing paths are reported as skipped. Repeating the same `--force` initialization is idempotent.
+
+Templates:
+
+- **Default (demo):** copies the bundled `examples/field-notes` memory files only — `core.md`, the two `state/*.md` snapshots and the twelve `notes/*.md` notes (15 files). The example README is not copied, and no code, config, frontmatter or script is written outside the target. Source is resolved relative to the installed module (`../examples/field-notes` from `dist/`), so it works from a checkout and from the GitHub package (`files` includes `dist`, `docs`, `examples`). If the bundled source is missing, initialization fails with `IO_ERROR` and suggests `--empty`.
+- **`--empty`:** creates `notes/`, `state/` and a short starter `core.md` with three generic rules; no notes or snapshots. The root is immediately usable by a worker (`memory_append` works; `memory_search` returns nothing until something is written).
+
+Result (library `initMemoryRoot`) is `{ root, template: "demo"|"empty", created: string[], skipped: string[] }`; directory entries in `created` end with `/`. CLI success prints a short human summary, the absolute root path, and two ready-to-paste MCP client configurations: worker (`npx -y github:tivver/asof-mcp --root <abs> --mode worker`) and a separate curator (`... --mode curator`) plus the link to `docs/CURATOR_PROMPT.md`. `init` performs no network access and uses no lock: it is a one-time setup step, not concurrent with running writers.
 
 ## 4. Retrieval and ranking
 
@@ -327,14 +349,14 @@ The sanitized example under `examples/field-notes` contains the original inciden
 
 ## 8. Known limitations and verification status
 
-- Tested on Windows with Node 24.21.0 and Node 20.20.2: 58 tests, 57 pass and 1 skipped on both. The skipped case creates a file symlink inside `notes/`, which this Windows account lacks privilege to create; the cross-platform directory-junction cases for `notes/`, `state/` and `core.md` ran and passed on both versions. `engines` declares >=20. No CI matrix has been run yet.
+- Tested on Windows with Node 24.21.0 and Node 20.20.2: 65 tests, 64 pass and 1 skipped on both. The skipped case creates a file symlink inside `notes/`, which this Windows account lacks privilege to create; the cross-platform directory-junction cases for `notes/`, `state/` and `core.md` ran and passed on both versions. `engines` declares >=20. No CI matrix has been run yet.
 - Stdio only. No HTTP/SSE transport, OAuth or multi-user permissions.
 - Flat YAML subset; third-party frontmatter with nested structures or inline flow lists in `tags` is rejected or treated as unparsed text, not interpreted.
 - Tombstones do not wipe bytes; `memory_read` still returns them by exact id. Redaction of content requires manual file removal.
 - `memory_append` slug derivation only keeps ASCII letters/digits; non-Latin titles need an explicit `slug` if a readable suffix is desired, otherwise `-note` is used. Timestamp in ids is server local time; `created` is UTC.
 - Search is lexical BM25 only; no semantic recall, stemming, synonyms or fuzzy spelling. Han indexing is character-bigram/unigram, not linguistic segmentation. Kana/Hangul runs are whole-word tokens. Snippets are plain-text windows and may cut Markdown formatting.
 - The 16 KiB snapshot threshold is a warning, not a hard cap. Nothing prevents a determined curator from writing a 60 KB snapshot; the tool only refuses to stay silent about it.
-- Locking targets a local filesystem. Cross-host shared filesystem use relies on wall-clock lease expiry and is not recommended for v0.1.
-- There is no persistent search index. Every search re-reads and tokenizes the requested layers. In two synthetic local benchmark runs (1,056 notes + 13 snapshots, about 3 MB, Node 24 on Windows) a cold search took roughly 0.27–0.75 s depending on run and machine load; `memory_list` of the 13 snapshots took 3–7 ms, a state read 1–2 ms, and an append or snapshot write 13–28 ms. For a few-megabyte library that is acceptable for interactive tool calls; much larger libraries would need a cache or index, which v0.1 deliberately does not attempt.
+- Locking targets a local filesystem. Cross-host shared filesystem use relies on wall-clock lease expiry and is not recommended for v0.2.
+- There is no persistent search index. Every search re-reads and tokenizes the requested layers. In two synthetic local benchmark runs (1,056 notes + 13 snapshots, about 3 MB, Node 24 on Windows) a cold search took roughly 0.27–0.75 s depending on run and machine load; `memory_list` of the 13 snapshots took 3–7 ms, a state read 1–2 ms, and an append or snapshot write 13–28 ms. For a few-megabyte library that is acceptable for interactive tool calls; much larger libraries would need a cache or index, which v0.2 deliberately does not attempt.
 - `audit.jsonl` is an append-only trail, not tamper-evident; a writer can edit it directly. Audit failure after a successful main write is reported as an error even though the main write may persist.
-- No Windows-specific ACL or antivirus exclusion handling. Defensive runtime input validation is implemented but no third-party security audit has been performed on this v0.1 code.
+- No Windows-specific ACL or antivirus exclusion handling. Defensive runtime input validation is implemented but no third-party security audit has been performed on this v0.2 code.

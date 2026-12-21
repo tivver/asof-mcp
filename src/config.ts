@@ -1,6 +1,6 @@
 import path from 'node:path';
 
-export const VERSION = '0.1.0';
+export const VERSION = '0.2.0';
 export const SERVER_NAME = 'asof-mcp';
 
 export type Mode = 'worker' | 'curator' | 'full';
@@ -34,7 +34,8 @@ export type ParsedCli = { kind: 'help' } | { kind: 'version' } | { kind: 'run'; 
 export const USAGE = `asof-mcp ${VERSION} — as-of-now state snapshots over an append-only Markdown log
 
 Usage:
-  asof-mcp --root <dir> [options]
+  asof-mcp init [<dir>] [--empty] [--force]   Create a ready-to-use memory root
+  asof-mcp --root <dir> [options]             Run the MCP server over stdio
 
 Options:
   --root <dir>                 Memory root directory (or env ASOF_MEMORY_ROOT)
@@ -50,7 +51,8 @@ Modes:
   curator  worker + state_write + memory_delete
   full     curator + core_write (core_read is available in every mode)
 
-The server speaks MCP over stdio. Logs and warnings go to stderr only.`;
+Run "asof-mcp init --help" for the initializer. The server speaks MCP over
+stdio; logs and warnings go to stderr only.`;
 
 function takeValue(argv: string[], index: number, inline: string | undefined, flag: string): { value: string; next: number } {
   if (inline !== undefined) return { value: inline, next: index };

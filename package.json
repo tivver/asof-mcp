@@ -1,6 +1,6 @@
 {
   "name": "asof-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "As-of-now state snapshots over an append-only Markdown log — a local, zero-database MCP memory server.",
   "license": "MIT",
   "author": "tivver",

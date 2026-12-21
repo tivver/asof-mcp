@@ -1,6 +1,8 @@
 export * from './config.js';
 export * from './errors.js';
 export * from './frontmatter.js';
+export { DEFAULT_INIT_DIR, INIT_USAGE, initMemoryRoot, parseInitArgs } from './init.js';
+export type { InitOptions, InitResult, ParsedInit } from './init.js';
 export {
   AUDIT_FILE,
   LOCK_FILE,
