@@ -73,7 +73,13 @@ function parsePayload(raw: string): LockPayload | undefined {
   }
 }
 
-async function tryCreate(lockPath: string, payload: LockPayload): Promise<boolean> {
+interface TryCreateOutcome {
+  acquired: boolean;
+  /** Set when a transient Windows sharing error hid an existing lock from open(). */
+  contentionError?: NodeJS.ErrnoException;
+}
+
+async function tryCreate(lockPath: string, payload: LockPayload): Promise<TryCreateOutcome> {
   let handle: FileHandle | undefined;
   let created = false;
   try {
@@ -81,20 +87,29 @@ async function tryCreate(lockPath: string, payload: LockPayload): Promise<boolea
     created = true;
     await handle.writeFile(JSON.stringify(payload), 'utf8');
     await handle.sync().catch(() => undefined);
-    return true;
+    return { acquired: true };
   } catch (error) {
-    if (isErrnoException(error) && error.code === 'EEXIST') return false;
+    if (isErrnoException(error) && error.code === 'EEXIST') return { acquired: false };
     if (!created && isErrnoException(error) && (error.code === 'EPERM' || error.code === 'EACCES' || error.code === 'EBUSY')) {
       // Windows may report a lock file that another process has open as
-      // EPERM/EACCES/EBUSY instead of EEXIST. If the path really exists this
-      // is contention; if it does not, the original error is a genuine I/O
-      // failure (for example the directory denies creation).
+      // EPERM/EACCES/EBUSY instead of EEXIST. This must be treated as
+      // contention even if an immediate lstat cannot see the file: under
+      // heavy churn the holder may be releasing it at that exact instant. The
+      // error is remembered so a timeout can still tell a live lock apart from
+      // a directory that permanently denies creation.
       try {
-        await fs.lstat(lockPath);
-        return false;
-      } catch {
-        throw error;
+        const stat = await fs.lstat(lockPath);
+        if (!stat.isFile()) throw error; // e.g. a directory squatting on the lock path: genuine I/O failure
+      } catch (probeError) {
+        if (probeError === error) throw error;
+        if (isErrnoException(probeError) && probeError.code === 'ENOENT') {
+          return { acquired: false, contentionError: error };
+        }
+        if (!isErrnoException(probeError) || (probeError.code !== 'EPERM' && probeError.code !== 'EACCES' && probeError.code !== 'EBUSY')) {
+          throw probeError;
+        }
       }
+      return { acquired: false, contentionError: error };
     }
     if (created) {
       // We own the new lock file but failed to populate it (for example the
@@ -254,9 +269,12 @@ export async function withFileLock<T>(
   };
   const deadline = Date.now() + timeoutMs;
   let delay = retryMinMs;
+  let lastContentionError: NodeJS.ErrnoException | undefined;
 
   for (;;) {
-    if (await tryCreate(lockPath, payload)) break;
+    const attempt = await tryCreate(lockPath, payload);
+    if (attempt.acquired) break;
+    if (attempt.contentionError) lastContentionError = attempt.contentionError;
     const observation = await inspectLock(lockPath, staleMs, Date.now());
     if (observation.stale) {
       await options.onStaleObserved?.(lockPath, observation.raw);
@@ -264,6 +282,18 @@ export async function withFileLock<T>(
       continue;
     }
     if (Date.now() >= deadline) {
+      if (lastContentionError) {
+        // Distinguish "a live lock exists but Windows hides it from open()"
+        // from "we could never see a lock file at all" (e.g. the directory
+        // denies creation). Only the former is a lock timeout.
+        let lockPresent = false;
+        try {
+          lockPresent = (await fs.lstat(lockPath)).isFile();
+        } catch {
+          lockPresent = false;
+        }
+        if (!lockPresent) throw lastContentionError;
+      }
       throw new MemoryError(
         'LOCK_TIMEOUT',
         `Timed out after ${timeoutMs} ms waiting for the memory write lock (${path.basename(lockPath)}). Another writer may be active; retry shortly.`,

@@ -216,9 +216,14 @@ test('30 concurrent in-process appends all land with unique ids and complete aud
   try {
     const clock = makeClock('2026-12-21T13:30:05.000Z');
     const store = new MemoryStore({ root, now: clock.now });
-    const results = await Promise.all(
+    const settled = await Promise.allSettled(
       Array.from({ length: 30 }, (_, i) => store.memoryAppend({ title: `Concurrent ${i}`, content: `Body of writer ${i}`, slug: 'race' })),
     );
+    // Let every writer finish before cleanup so a first failure is not masked
+    // by ENOTEMPTY while other appends are still running.
+    const failed = settled.find((outcome) => outcome.status === 'rejected');
+    if (failed) throw failed.reason;
+    const results = settled.map((outcome) => outcome.value);
     const ids = new Set(results.map((r) => r.id));
     assert.equal(ids.size, 30);
     for (const r of results) assert.match(r.id, /^\d{8}-\d{6}-race(-\d+)?$/);
@@ -254,7 +259,9 @@ test('separate OS processes serialize through the same lock file', async () => {
         env: { ...process.env, ROOT: root, STORE_URL, WORKER: String(worker) },
       }),
     );
-    await Promise.all(workers);
+    const settledWorkers = await Promise.allSettled(workers);
+    const failedWorker = settledWorkers.find((outcome) => outcome.status === 'rejected');
+    if (failedWorker) throw failedWorker.reason;
     const store = new MemoryStore({ root });
     const listed = await store.memoryList({ layer: 'notes', limit: 100 });
     assert.equal(listed.count, 20);
