@@ -85,7 +85,7 @@ npx -y github:tivver/asof-mcp init ./my-memory
 
 ### 3. 配一个 curator
 
-在**另一个**模型会话里，使用 `init` 打印的 `asof-curator` 配置（同一段配置改 `--mode curator`），并把 [`docs/CURATOR_PROMPT.md`](docs/CURATOR_PROMPT.md) 的提示词模板交给它。可以在攒了一批笔记后跑、在一个工作会话结束时跑，或按你定的节奏跑。它读最近的笔记，重写受影响的快照。**没有任何东西会自动去调模型**：asof-mcp 是存储和权限边界，模型由你的宿主提供。
+在**另一个**模型会话里，使用 `init` 打印的 `asof-curator` 配置（同一段配置改 `--mode curator`），并使用内置的 `asof_curate` 提示词（如果 MCP 宿主支持 prompts）或 [`docs/CURATOR_PROMPT.md`](docs/CURATOR_PROMPT.md) 里的模板。可以在攒了一批笔记后跑、在一个工作会话结束时跑，或按你定的节奏跑。它读最近的笔记，重写受影响的快照。**没有任何东西会自动去调模型**：asof-mcp 是存储和权限边界，模型由你的宿主提供。
 
 想固定版本？把 `github:tivver/asof-mcp` 换成 `github:tivver/asof-mcp#<commit-or-tag>`。
 
@@ -93,6 +93,8 @@ npx -y github:tivver/asof-mcp init ./my-memory
 
 - **两层都是纯 Markdown。** 历史保持不可变；现状放在按领域划分的快照里，新会话不用翻日志就能接上。
 - **由工具强制的角色。** worker 会话启动的服务器不暴露写快照的工具；curator 会话才拿到所需的写工具。
+- **自带提示词。** 支持 MCP prompts 的宿主能直接拿到 `asof_worker`（工作会话指南）和 `asof_curate`（curator 流程），和工具一样按模式过滤。
+- **curator 补读成本低。** `memory_list({ layer: "notes", since: <快照的 verified_at> })` 只返回快照之后创建的笔记，curator 不用重扫整本日志。
 - **对 Prompt Cache 友好。** 快照索引是 `asof://state-index` MCP 资源，设计成会话开始时读一次，然后冻结进提示词。搜索和列表仍实时读盘，所以新写入马上可见，又不用改缓存前缀。
 - **朴素、耐用的存储。** 没有 SQLite、向量库、embedding API 或守护进程；唯一运行时依赖是 `@modelcontextprotocol/sdk`。写入走跨进程锁和原子替换；删除用墓碑；排序只读 frontmatter 时间戳，从不读文件系统 `mtime`；坏文件会被跳过并显式告警。
 
