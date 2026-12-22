@@ -13,8 +13,14 @@ import { listTmpLeftovers, makeClock, makeTempRoot, readAudit, removeTempRoot } 
 const execFileAsync = promisify(execFile);
 const STORE_URL = pathToFileURL(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'store.js')).href;
 
+// A live local process that is not this one. A lock carrying this process's
+// own PID with a token it never issued is (correctly) treated as a leftover
+// from an earlier process that had the same PID, so "live holder" fixtures
+// must use another process. The test runner parent outlives every test file.
+const LIVE_PID = process.ppid;
+
 function lockPayload(overrides = {}) {
-  return JSON.stringify({ token: 'foreign-token', pid: process.pid, hostname: os.hostname(), created_at: new Date().toISOString(), ...overrides });
+  return JSON.stringify({ token: 'foreign-token', pid: LIVE_PID, hostname: os.hostname(), created_at: new Date().toISOString(), ...overrides });
 }
 
 test('withFileLock creates an exclusive lock, runs the callback, and releases it', async () => {
@@ -48,7 +54,7 @@ test('a live holder is respected until timeout, never stolen', async () => {
   const root = await makeTempRoot('asof-lock');
   const lockPath = path.join(root, '.asof.lock');
   try {
-    const original = lockPayload({ pid: process.pid, hostname: os.hostname() });
+    const original = lockPayload({ pid: LIVE_PID, hostname: os.hostname() });
     await fs.writeFile(lockPath, original);
     const started = Date.now();
     await assert.rejects(
@@ -66,7 +72,7 @@ test('a slow local holder is never stolen for age alone', async () => {
   const root = await makeTempRoot('asof-lock');
   const lockPath = path.join(root, '.asof.lock');
   try {
-    const slow = lockPayload({ pid: process.pid, hostname: os.hostname(), created_at: new Date(Date.now() - 60_000).toISOString() });
+    const slow = lockPayload({ pid: LIVE_PID, hostname: os.hostname(), created_at: new Date(Date.now() - 60_000).toISOString() });
     await fs.writeFile(lockPath, slow);
     await assert.rejects(
       withFileLock(lockPath, { timeoutMs: 100, staleMs: 50, retryMinMs: 5, retryMaxMs: 10 }, async () => 'never'),
@@ -111,6 +117,66 @@ test('a lock left by a dead local process is reclaimed immediately', async () =>
   }
 });
 
+test('P0 regression: a leftover lock with our own recycled PID is reclaimed, not waited on forever', async () => {
+  // Container restart: the server is PID 1 again, the hostname is fixed, and
+  // the previous incarnation left its lock behind. Before the fix this was
+  // judged "alive" (it is us) and every write hit LOCK_TIMEOUT forever.
+  const root = await makeTempRoot('asof-lock');
+  const lockPath = path.join(root, '.asof.lock');
+  try {
+    await fs.writeFile(lockPath, lockPayload({ token: 'previous-incarnation', pid: process.pid, created_at: new Date().toISOString() }));
+    let ran = false;
+    await withFileLock(lockPath, { timeoutMs: 500, retryMinMs: 5, retryMaxMs: 10 }, async () => {
+      ran = true;
+    });
+    assert.equal(ran, true);
+    await assert.rejects(() => fs.access(lockPath), { code: 'ENOENT' });
+    assert.deepEqual(await listTmpLeftovers(root), []);
+  } finally {
+    await removeTempRoot(root);
+  }
+});
+
+test('P0 regression: a live local PID is only trusted up to maxLocalHoldMs (PID reuse)', async () => {
+  const root = await makeTempRoot('asof-lock');
+  const lockPath = path.join(root, '.asof.lock');
+  try {
+    // LIVE_PID answers kill(pid, 0), but the lock is far older than any write
+    // could take: the PID now belongs to an unrelated process.
+    await fs.writeFile(lockPath, lockPayload({ token: 'recycled', created_at: new Date(Date.now() - 5_000).toISOString() }));
+    let ran = false;
+    await withFileLock(lockPath, { timeoutMs: 500, maxLocalHoldMs: 1_000, retryMinMs: 5, retryMaxMs: 10 }, async () => {
+      ran = true;
+    });
+    assert.equal(ran, true);
+
+    // Within the bound the same live PID is still respected.
+    const fresh = lockPayload({ token: 'recent', created_at: new Date().toISOString() });
+    await fs.writeFile(lockPath, fresh);
+    await assert.rejects(
+      withFileLock(lockPath, { timeoutMs: 80, maxLocalHoldMs: 60_000, retryMinMs: 5, retryMaxMs: 10 }, async () => 'never'),
+      (error) => error.code === 'LOCK_TIMEOUT',
+    );
+    assert.equal(await fs.readFile(lockPath, 'utf8'), fresh);
+  } finally {
+    await removeTempRoot(root);
+  }
+});
+
+test('store writes recover from a years-old lock whose PID is alive again', async () => {
+  const root = await makeTempRoot('asof-lock');
+  try {
+    // PID 1 always exists (kill -0 gives EPERM for non-root, which counts as alive).
+    const pid = process.platform === 'win32' ? LIVE_PID : 1;
+    await fs.writeFile(path.join(root, '.asof.lock'), lockPayload({ token: 'ancient', pid, created_at: '2020-01-01T00:00:00.000Z' }));
+    const store = new MemoryStore({ root, lockTimeoutMs: 1_000 });
+    const result = await store.memoryAppend({ title: 'after restart', content: 'writes work again' });
+    assert.equal(result.layer, 'notes');
+  } finally {
+    await removeTempRoot(root);
+  }
+});
+
 test('P0 regression: a fresh lock that replaced the judged-stale lock is never deleted', async () => {
   const root = await makeTempRoot('asof-lock');
   const lockPath = path.join(root, '.asof.lock');
@@ -121,7 +187,7 @@ test('P0 regression: a fresh lock that replaced the judged-stale lock is never d
 
     // Between "this stale lock is observed" and reclamation, a live process
     // replaces it with its own fresh lock. This is the TOCTOU window.
-    const freshRaw = lockPayload({ token: 'successor-live', pid: process.pid, hostname: os.hostname(), created_at: new Date().toISOString() });
+    const freshRaw = lockPayload({ token: 'successor-live', pid: LIVE_PID, hostname: os.hostname(), created_at: new Date().toISOString() });
     let replaced = false;
     let ran = false;
     await assert.rejects(
@@ -159,7 +225,7 @@ test('reclaimStaleLock only unlinks bytes that match the stale observation', asy
   const lockPath = path.join(root, '.asof.lock');
   try {
     const staleRaw = lockPayload({ token: 'old-generation', pid: 999_999, hostname: os.hostname() });
-    const freshRaw = lockPayload({ token: 'new-generation', pid: process.pid, hostname: os.hostname() });
+    const freshRaw = lockPayload({ token: 'new-generation', pid: LIVE_PID, hostname: os.hostname() });
     await fs.writeFile(lockPath, freshRaw);
     await reclaimStaleLock(lockPath, 'reclaimer-1', staleRaw);
     assert.equal(await fs.readFile(lockPath, 'utf8'), freshRaw);
