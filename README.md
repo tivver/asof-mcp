@@ -85,7 +85,7 @@ Paste the printed config into your MCP client and restart or reload it. It looks
 
 ### 3. Add a curator
 
-In a **separate** model session, use the printed `asof-curator` config (the same block with `--mode curator`) and the prompt template from [`docs/CURATOR_PROMPT.md`](docs/CURATOR_PROMPT.md). Run it after a batch of notes, at the end of a work session, or on a schedule you choose. It reads recent notes and rewrites the affected snapshots. Nothing calls an LLM automatically: asof-mcp is the storage and permission boundary, your host provides the model.
+In a **separate** model session, use the printed `asof-curator` config (the same block with `--mode curator`) and either the built-in `asof_curate` prompt (if your MCP host supports prompts) or the template from [`docs/CURATOR_PROMPT.md`](docs/CURATOR_PROMPT.md). Run it after a batch of notes, at the end of a work session, or on a schedule you choose. It reads recent notes and rewrites the affected snapshots. Nothing calls an LLM automatically: asof-mcp is the storage and permission boundary, your host provides the model.
 
 Want to pin a revision? Use `github:tivver/asof-mcp#<commit-or-tag>` in place of `github:tivver/asof-mcp`.
 
@@ -93,6 +93,8 @@ Want to pin a revision? Use `github:tivver/asof-mcp#<commit-or-tag>` in place of
 
 - **Two layers, both plain Markdown.** History stays immutable; current truth lives in per-domain snapshots a fresh session can read without digging through the log.
 - **Tool-enforced roles.** The server started by a worker session exposes no snapshot-writing tool; a curator session gets the write tools it needs.
+- **Prompts included.** Hosts that support MCP prompts get `asof_worker` (working-session guide) and `asof_curate` (curator procedure), filtered by mode like the tools.
+- **Cheap curator catch-up.** `memory_list({ layer: "notes", since: <snapshot verified_at> })` returns only notes created after a snapshot, so a curator does not need to re-scan the whole log.
 - **Prompt-cache friendly.** The snapshot index is the `asof://state-index` MCP resource, designed to be read once at session start and frozen in the prompt. Search and list still read live files, so new writes are visible immediately without changing the cached prefix.
 - **Boring, durable storage.** No SQLite, vector database, embedding API, or daemon; the only runtime dependency is `@modelcontextprotocol/sdk`. Writes use a cross-process lock and atomic replacement; deletions are tombstones; ordering uses frontmatter timestamps, never filesystem `mtime`; malformed files are skipped with explicit warnings.
 
