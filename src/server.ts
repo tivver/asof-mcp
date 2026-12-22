@@ -1,6 +1,8 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import {
   CallToolRequestSchema,
+  GetPromptRequestSchema,
+  ListPromptsRequestSchema,
   ListResourcesRequestSchema,
   ListToolsRequestSchema,
   ReadResourceRequestSchema,
@@ -9,6 +11,7 @@ import type { Tool, ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
 import type { Mode } from './config.js';
 import { SERVER_NAME, VERSION } from './config.js';
 import { MemoryError } from './errors.js';
+import { promptsForMode, renderPrompt } from './prompts.js';
 import type { MemoryStore } from './store.js';
 
 type Args = Record<string, unknown>;
@@ -112,12 +115,13 @@ const TOOLS: ToolDefinition[] = [
     modes: ALL,
     title: 'List snapshots or recent notes',
     description:
-      'List the snapshot index or recent live notes. layer:"state" (the default) returns every valid snapshot with domain, status, verified_at and size_bytes, newest verification first — ideal as a session-start index that stays frozen in the prompt. layer:"notes" returns up to limit recent non-deleted notes, newest created first. layer:"all" returns snapshots followed by recent notes. limit (1-1000, default 20) applies only to notes.',
+      'List the snapshot index or recent live notes. layer:"state" (the default) returns every valid snapshot with domain, status, verified_at and size_bytes, newest verification first — ideal as a session-start index that stays frozen in the prompt. layer:"notes" returns up to limit recent non-deleted notes, newest created first. layer:"all" returns snapshots followed by recent notes. limit (1-1000, default 20) applies only to notes. since (ISO timestamp) keeps only notes created strictly after it — pass a snapshot\'s verified_at to get exactly the notes a curator has not yet folded in.',
     inputSchema: {
       type: 'object',
       properties: {
         layer: { type: 'string', enum: ['state', 'notes', 'all'], default: 'state', description: 'Which layer to list.' },
         limit: { type: 'integer', minimum: 1, maximum: 1000, default: 20, description: 'Maximum notes to return (ignored for snapshots).' },
+        since: { type: 'string', description: 'Optional ISO timestamp. Only notes whose frontmatter created is strictly later are listed (ignored for snapshots).' },
       },
       additionalProperties: false,
     },
@@ -126,6 +130,7 @@ const TOOLS: ToolDefinition[] = [
       store.memoryList({
         layer: optionalString(args, 'layer') as 'state' | 'notes' | 'all' | undefined,
         limit: optionalInteger(args, 'limit'),
+        since: optionalString(args, 'since'),
       }),
   },
   {
@@ -269,13 +274,31 @@ export function createAsOfServer(store: MemoryStore): Server {
       capabilities: {
         tools: { listChanged: false },
         resources: { listChanged: false },
+        prompts: { listChanged: false },
       },
       instructions:
-        'asof-mcp keeps two layers of plain Markdown. state/ holds concise current-truth snapshots, each true as of its verified_at; read the asof://state-index resource once at session start and treat it as frozen for the session. notes/ is the append-only log of what happened. Read snapshots first, fetch full items on demand, and append notes for new durable events.',
+        'asof-mcp keeps two layers of plain Markdown. state/ holds concise current-truth snapshots, each true as of its verified_at; read the asof://state-index resource once at session start and treat it as frozen for the session. notes/ is the append-only log of what happened. Read snapshots first, fetch full items on demand, and append notes for new durable events. The asof_worker prompt has the full working-session guide; curator sessions use asof_curate.',
     },
   );
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: enabled.map(publicTool) }));
+
+  server.setRequestHandler(ListPromptsRequestSchema, async () => ({
+    prompts: promptsForMode(mode).map((prompt) => ({
+      name: prompt.name,
+      title: prompt.title,
+      description: prompt.description,
+      arguments: prompt.arguments,
+    })),
+  }));
+
+  server.setRequestHandler(GetPromptRequestSchema, async (request) => {
+    const text = renderPrompt(mode, request.params.name, request.params.arguments);
+    return {
+      description: promptsForMode(mode).find((prompt) => prompt.name === request.params.name)?.description,
+      messages: [{ role: 'user' as const, content: { type: 'text' as const, text } }],
+    };
+  });
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const name = request.params.name;

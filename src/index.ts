@@ -37,5 +37,7 @@ export type {
   Warning,
 } from './store.js';
 export { createAsOfServer, toolNamesForMode, toolsForMode } from './server.js';
+export { CURATOR_PROMPT_TEXT, PROMPTS, WORKER_GUIDE_TEXT, promptsForMode, renderPrompt } from './prompts.js';
+export type { PromptArgument, PromptDefinition } from './prompts.js';
 export { makeSnippet, rankDocuments, tokenize } from './search.js';
 export type { Layer, RankOptions, RankedDocument, SearchDocument } from './search.js';

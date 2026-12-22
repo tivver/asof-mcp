@@ -10,6 +10,13 @@ export interface LockOptions {
   timeoutMs?: number;
   /** A lock older than this is considered abandoned. */
   staleMs?: number;
+  /**
+   * Upper bound on how long a same-host lock whose PID still answers is
+   * trusted. PIDs are reused (container restarts, reboots), so liveness alone
+   * cannot prove that the process which wrote the lock is still the one
+   * running. Far above any real write; only catches recycled PIDs.
+   */
+  maxLocalHoldMs?: number;
   retryMinMs?: number;
   retryMaxMs?: number;
   /**
@@ -29,9 +36,19 @@ interface LockPayload {
 const DEFAULTS = {
   timeoutMs: 10_000,
   staleMs: 30_000,
+  maxLocalHoldMs: 10 * 60_000,
   retryMinMs: 15,
   retryMaxMs: 120,
 };
+
+/**
+ * Tokens of every withFileLock call in this process that may currently own
+ * the lock file. A token is registered before the exclusive create (so a
+ * concurrent sibling call never observes our fresh lock as unknown) and
+ * removed after release. A same-host lock carrying our own PID but a token
+ * not in this set was written by an earlier process that had the same PID.
+ */
+const heldTokens = new Set<string>();
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -135,7 +152,7 @@ type LockObservation = { stale: true; raw: string } | { stale: false };
  * with it. Reclamation must compare against those bytes, never re-read the
  * path and treat whatever is there now as the stale lock.
  */
-async function inspectLock(lockPath: string, staleMs: number, nowMs: number): Promise<LockObservation> {
+async function inspectLock(lockPath: string, staleMs: number, maxLocalHoldMs: number, nowMs: number): Promise<LockObservation> {
   let raw: string;
   let mtimeMs: number;
   try {
@@ -149,11 +166,20 @@ async function inspectLock(lockPath: string, staleMs: number, nowMs: number): Pr
   }
   const payload = parsePayload(raw);
   if (payload) {
-    // Same host: PID liveness is authoritative, so a slow-but-alive local
-    // writer is never evicted for age alone.
-    if (payload.hostname === os.hostname()) return pidAlive(payload.pid) ? { stale: false } : { stale: true, raw };
-    // Another host: we cannot probe its PIDs, so only age can expire it.
     const age = nowMs - Date.parse(payload.created_at);
+    if (payload.hostname === os.hostname()) {
+      // Our own PID: we know exactly which locks this process may hold. Any
+      // other token was written by an earlier process that had this PID
+      // (typical after a container restart, where the server is PID 1 again).
+      if (payload.pid === process.pid) return heldTokens.has(payload.token) ? { stale: false } : { stale: true, raw };
+      // Dead local PID: reclaim immediately.
+      if (!pidAlive(payload.pid)) return { stale: true, raw };
+      // Live local PID: trusted, so a slow writer is not evicted at staleMs.
+      // But PIDs are recycled, so liveness is only believed up to
+      // maxLocalHoldMs — orders of magnitude above any real write.
+      return Number.isFinite(age) && age > maxLocalHoldMs ? { stale: true, raw } : { stale: false };
+    }
+    // Another host: we cannot probe its PIDs, so only age can expire it.
     return Number.isFinite(age) && age > staleMs ? { stale: true, raw } : { stale: false };
   }
   // Unparseable lock file: only age can condemn it.
@@ -247,9 +273,10 @@ async function unlinkWithRetry(target: string): Promise<void> {
  *
  * The lock is exclusive-create (`wx`) with PID liveness checks for dead local
  * holders, age-based expiry for crashed/foreign holders, and bounded retry
- * with jitter. A live writer is never evicted merely for being slow: age only
- * expires a lock older than `staleMs` (30 s by default), far longer than any
- * single write asof-mcp performs.
+ * with jitter. A live writer is never evicted merely for being slow: a
+ * foreign-host lock expires after `staleMs` (30 s by default) and a live
+ * same-host PID is only doubted after `maxLocalHoldMs` (10 min by default),
+ * both far longer than any single write asof-mcp performs.
  */
 export async function withFileLock<T>(
   lockPath: string,
@@ -258,6 +285,7 @@ export async function withFileLock<T>(
 ): Promise<T> {
   const timeoutMs = options.timeoutMs ?? DEFAULTS.timeoutMs;
   const staleMs = options.staleMs ?? DEFAULTS.staleMs;
+  const maxLocalHoldMs = options.maxLocalHoldMs ?? DEFAULTS.maxLocalHoldMs;
   const retryMinMs = options.retryMinMs ?? DEFAULTS.retryMinMs;
   const retryMaxMs = options.retryMaxMs ?? DEFAULTS.retryMaxMs;
   const token = randomUUID();
@@ -271,43 +299,53 @@ export async function withFileLock<T>(
   let delay = retryMinMs;
   let lastContentionError: NodeJS.ErrnoException | undefined;
 
-  for (;;) {
-    const attempt = await tryCreate(lockPath, payload);
-    if (attempt.acquired) break;
-    if (attempt.contentionError) lastContentionError = attempt.contentionError;
-    const observation = await inspectLock(lockPath, staleMs, Date.now());
-    if (observation.stale) {
-      await options.onStaleObserved?.(lockPath, observation.raw);
-      await reclaimStaleLock(lockPath, token, observation.raw);
-      continue;
-    }
-    if (Date.now() >= deadline) {
-      if (lastContentionError) {
-        // Distinguish "a live lock exists but Windows hides it from open()"
-        // from "we could never see a lock file at all" (e.g. the directory
-        // denies creation). Only the former is a lock timeout.
-        let lockPresent = false;
-        try {
-          lockPresent = (await fs.lstat(lockPath)).isFile();
-        } catch {
-          lockPresent = false;
-        }
-        if (!lockPresent) throw lastContentionError;
-      }
-      throw new MemoryError(
-        'LOCK_TIMEOUT',
-        `Timed out after ${timeoutMs} ms waiting for the memory write lock (${path.basename(lockPath)}). Another writer may be active; retry shortly.`,
-      );
-    }
-    const jitter = Math.floor(Math.random() * retryMinMs);
-    await sleep(Math.min(delay + jitter, retryMaxMs, Math.max(1, deadline - Date.now())));
-    delay = Math.min(Math.ceil(delay * 1.5), retryMaxMs);
-  }
-
+  // Registered before the first create so that a concurrent call in this
+  // process never sees our brand-new lock as a leftover with our PID.
+  heldTokens.add(token);
   try {
-    return await fn();
+    for (;;) {
+      // Stamp each attempt: the age of a lock must mean "held since", not
+      // "started waiting since".
+      payload.created_at = new Date().toISOString();
+      const attempt = await tryCreate(lockPath, payload);
+      if (attempt.acquired) break;
+      if (attempt.contentionError) lastContentionError = attempt.contentionError;
+      const observation = await inspectLock(lockPath, staleMs, maxLocalHoldMs, Date.now());
+      if (observation.stale) {
+        await options.onStaleObserved?.(lockPath, observation.raw);
+        await reclaimStaleLock(lockPath, token, observation.raw);
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        if (lastContentionError) {
+          // Distinguish "a live lock exists but Windows hides it from open()"
+          // from "we could never see a lock file at all" (e.g. the directory
+          // denies creation). Only the former is a lock timeout.
+          let lockPresent = false;
+          try {
+            lockPresent = (await fs.lstat(lockPath)).isFile();
+          } catch {
+            lockPresent = false;
+          }
+          if (!lockPresent) throw lastContentionError;
+        }
+        throw new MemoryError(
+          'LOCK_TIMEOUT',
+          `Timed out after ${timeoutMs} ms waiting for the memory write lock (${path.basename(lockPath)}). Another writer may be active; retry shortly. If no asof-mcp writer is running, the lock file is a leftover and can be deleted.`,
+        );
+      }
+      const jitter = Math.floor(Math.random() * retryMinMs);
+      await sleep(Math.min(delay + jitter, retryMaxMs, Math.max(1, deadline - Date.now())));
+      delay = Math.min(Math.ceil(delay * 1.5), retryMaxMs);
+    }
+
+    try {
+      return await fn();
+    } finally {
+      await releaseLock(lockPath, token);
+    }
   } finally {
-    await releaseLock(lockPath, token);
+    heldTokens.delete(token);
   }
 }
 

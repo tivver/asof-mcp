@@ -188,12 +188,16 @@ export interface NoteSummary {
 export interface ListInput {
   layer?: 'state' | 'notes' | 'all';
   limit?: number;
+  /** ISO timestamp; only notes whose frontmatter `created` is strictly later are listed. */
+  since?: string;
 }
 
 export type ListItem = StateSummary | NoteSummary;
 
 export interface ListResult {
   layer: 'state' | 'notes' | 'all';
+  /** Normalized echo of the `since` filter, when one was given. */
+  since?: string;
   count: number;
   items: ListItem[];
   warnings?: Warning[];
@@ -728,6 +732,11 @@ export class MemoryStore {
     if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
       throw new MemoryError('INVALID_ARGUMENT', 'limit must be an integer between 1 and 1000');
     }
+    let since: { iso: string; ms: number } | undefined;
+    if (input.since !== undefined) {
+      if (typeof input.since !== 'string') throw new MemoryError('INVALID_ARGUMENT', 'since must be an ISO timestamp string');
+      since = parseTime(input.since, 'since', (message) => new MemoryError('INVALID_ARGUMENT', message));
+    }
     const items: ListItem[] = [];
     const warnings: Warning[] = [];
     if (layer === 'state' || layer === 'all') {
@@ -739,12 +748,13 @@ export class MemoryStore {
       const { records, warnings: w } = await this.loadNotes();
       warnings.push(...w);
       const live = records
-        .filter((record) => !record.deleted)
+        .filter((record) => !record.deleted && (since === undefined || record.createdMs > since.ms))
         .sort((a, b) => (b.createdMs - a.createdMs) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
         .slice(0, limit);
       for (const record of live) items.push(this.noteSummary(record));
     }
     const result: ListResult = { layer, count: items.length, items };
+    if (since !== undefined) result.since = since.iso;
     if (warnings.length > 0) result.warnings = warnings;
     return result;
   }
