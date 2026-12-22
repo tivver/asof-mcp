@@ -190,10 +190,11 @@ Annotations: read tools `readOnlyHint:true`, `destructiveHint:false`, `idempoten
   - Notes: `title`, `tags`, `created`, `deleted`; if tombstoned also `deleted_at`, `deleted_reason` when present.
 - `content` is the body without frontmatter or trailing canonical newline. If `offset >= total_chars`, returns empty content, `returned_chars:0`, `next_offset:null`, echoing the requested offset. Otherwise `next_offset = start + returned` when more remain, else `null`. `truncated` is `next_offset !== null`.
 
-#### `memory_list({layer?, limit?})`
+#### `memory_list({layer?, limit?, since?})`
 
 - `layer`: `state` (default) | `notes` | `all`. `limit`: integer 1–1000, default 20; applies to notes only.
-- Result `{layer, count, items, warnings?}`.
+- `since`: optional timestamp string parsed like `verified_at` (invalid → `INVALID_ARGUMENT`). Notes are kept only when frontmatter `created` is strictly later; the filter is applied before `limit`. Snapshots are unaffected. When given, the result carries `since` as the normalized ISO string.
+- Result `{layer, since?, count, items, warnings?}`.
   - State summary: `{id, layer:"state", domain, status, verified_at, sources, size_bytes}`.
   - Note summary: `{id, layer:"notes", title, tags, created, size_bytes}`.
 - State: all valid snapshots, `verified_at` descending then domain ascending. Notes: live notes only, `created` descending then id ascending, first `limit`. `all`: all state summaries followed by up to `limit` note summaries. `size_bytes` is the UTF-8 byte length of the complete source file.
@@ -219,6 +220,13 @@ As §2.5. `core_write` result `{chars, limit, bytes}`; audit action `core_write`
 - `asof://state-index`, mime `application/json`: text JSON `{snapshots:[StateSummary...], warnings?}` built from the same data as `memory_list({layer:"state"})`. No timestamp of generation is embedded, so identical memory yields identical text. Hosts should read once at session start; a snapshot created later is still found by tools.
 - `asof://core`, mime `text/markdown`: `coreRead().content` (empty string if absent).
 - Unknown URI → error `NOT_FOUND` message `Unknown resource: <uri>` (delivered by the protocol layer as a JSON-RPC error).
+
+### 3.4.1 Prompts
+
+Capability `prompts` (`listChanged:false`). Prompts are filtered by mode exactly like tools; `prompts/get` for a prompt outside the mode fails with `Prompt "<name>" is not available in <mode> mode`. Each returns one `user` text message.
+
+- `asof_worker` (all modes, no arguments): working-session guide.
+- `asof_curate` (curator, full): the fenced block of `docs/CURATOR_PROMPT.md`, embedded verbatim in `src/prompts.ts` (a test fails if they drift). Optional arguments `project` and `since` replace the template's `[Optional context: …]` line with a `Context:` line; with neither, that line is removed rather than shown with placeholders.
 
 ### 3.5 CLI
 
@@ -304,14 +312,18 @@ Acquire loop:
 
 1. `open(lockPath, "wx")`, write payload, best-effort fsync, close. `EEXIST` → go to inspection. Windows may report a lock file already held open by another process as `EPERM`/`EACCES`/`EBUSY` instead of `EEXIST`. A quick `lstat` that sees a non-regular entry (for example a directory squatting on the lock path) rethrows the original error as `IO_ERROR` immediately. Otherwise the transient errno is treated as contention and remembered — even if `lstat` momentarily misses the file while its holder is releasing it under heavy churn — and the loop backs off and retries. At the timeout, if such an error was seen and `lstat` still cannot find a regular lock file, the original errno is raised (`IO_ERROR`), not `LOCK_TIMEOUT`; a regular lock file held by a live process gives `LOCK_TIMEOUT`. If payload writing fails after creation, the creator removes its own half-made lock before raising.
 2. Inspect lock and stat it. A "stale" verdict carries a snapshot of the exact raw bytes that were judged:
-   - Parseable payload on **this host** (`hostname` equals ours): stale iff PID is not alive (`process.kill(pid,0)`; `EPERM` counts as alive). Age is ignored: a slow live local writer is never evicted.
+   - Parseable payload on **this host** (`hostname` equals ours):
+     - PID equals our own: stale iff the token is not one this process has registered for an in-flight `withFileLock` call. Tokens are registered before the exclusive create and removed after release, so concurrent calls in one process never misjudge each other; a foreign token with our PID was left by an earlier process that had the same PID (container restart, reboot).
+     - PID not alive (`process.kill(pid,0)`; `EPERM` counts as alive): stale.
+     - PID alive: stale only when `now - created_at > maxLocalHoldMs` (default 600,000 ms). A slow live writer is not evicted at `staleMs`, but PID liveness cannot prove the lock's writer is the process now holding that PID, so it is believed only up to this bound.
+   - `created_at` is stamped on every acquisition attempt, so it means "held since", not "started waiting since".
    - Parseable payload from **another host**: stale iff `now - created_at > staleMs` (default 30,000 ms). Its PIDs cannot be probed.
    - Unparseable/empty lock (e.g. creator between open and write, or crash): stale iff file mtime older than `staleMs`.
 3. If stale, reclaim using that captured bytes snapshot. First re-check the path: if it no longer holds exactly the judged bytes (or is gone), a new holder already replaced or released it — return to the acquire loop without moving anything. If it still matches, rename the path to a unique `.reclaim-<token>` grave and read the moved file back. If its content equals the judged bytes, unlink the grave. If content differs (the lock was replaced in the very short gap between re-check and rename), restore the moved lock at the original path with hard link (fallback `copyFile` with `COPYFILE_EXCL`, which never overwrites), then unlink the grave copy. The re-check is only an abort test; the comparison of record is always against the bytes captured when staleness was decided. A fresh lock is never adopted as the new "observed stale" value.
 4. If not stale, sleep bounded exponential backoff with jitter (15 ms → 120 ms cap) and retry until `timeoutMs` default 10,000 ms. On expiry throw `LOCK_TIMEOUT`; nothing was written.
 5. After acquiring, run callback; release in `finally` only if the lock still contains our token (so a lock reclaimed by someone else after our death/expiry is not deleted). Removing the lock file retries transient Windows sharing errors (`EPERM`/`EACCES`/`EBUSY`) for up to about 150 ms.
 
-The write operations are bounded small files; 30 s is orders of magnitude above normal hold time. Cross-host shared filesystems are not a primary target: clock skew or a writer stalled longer than `staleMs` there can break mutual exclusion. On the supported single-host setup, a stale verdict means a dead or unparseable abandoned lock, and any replacement by a fresh holder before the re-check makes reclamation back off untouched. The remaining restore branch only covers replacement inside the instruction-scale gap between that re-check and the atomic rename. Its restore itself is exclusive (never overwrites), though the tiny interval in which the fresh lock is moved is not serialized against a third acquirer; it is a best-effort last line of defence, not the primary protection. Live local holders are PID-protected and are never reclaimed.
+The write operations are bounded small files; 30 s is orders of magnitude above normal hold time. Cross-host shared filesystems are not a primary target: clock skew or a writer stalled longer than `staleMs` there can break mutual exclusion. On the supported single-host setup, a stale verdict means a dead or unparseable abandoned lock, and any replacement by a fresh holder before the re-check makes reclamation back off untouched. The remaining restore branch only covers replacement inside the instruction-scale gap between that re-check and the atomic rename. Its restore itself is exclusive (never overwrites), though the tiny interval in which the fresh lock is moved is not serialized against a third acquirer; it is a best-effort last line of defence, not the primary protection. Live local holders are PID-protected up to `maxLocalHoldMs`; beyond that a live PID is assumed to be recycled.
 
 ### 5.3 What is serialized
 
